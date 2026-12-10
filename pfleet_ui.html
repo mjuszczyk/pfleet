@@ -174,7 +174,12 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
    <div class="card small">
     <ol class="steps">
      <li>On the firewall: <b>System → Advanced → Admin Access</b> → enable <b>Secure Shell</b>, set authentication to <b>Public Key Only</b>.</li>
-     <li><b>System → User Manager → admin</b> → paste this key into <b>Authorized SSH Keys</b>:</li>
+     <li>Pick the SSH user pfleet logs in as:
+      <ul>
+       <li><b>Recommended (keeps admin disabled):</b> install the <b>sudo</b> package. In <b>System → User Manager</b> add a user (e.g. <code>pfleet</code>) with the <b>User - System: Shell account access</b> privilege. In <b>System → sudo</b> give it Run As <b>root</b>, <b>No Password</b>, commands <code>/usr/local/bin/php, /bin/cat</code>. pfleet uses sudo automatically for any user other than admin/root.</li>
+       <li><b>Or</b> use <b>admin</b> (it is root on pfSense; no sudo needed).</li>
+      </ul>
+      Paste this key into that user's <b>Authorized SSH Keys</b>:</li>
     </ol>
     <textarea id="pubkey" readonly style="min-height:70px"></textarea>
     <div class="btns"><button class="b" id="copykey">Copy key</button></div>

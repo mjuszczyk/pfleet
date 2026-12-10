@@ -189,7 +189,7 @@ if (!function_exists('config_get_path')) out(['ok'=>false,'error'=>'pfSense too 
 $P = json_decode(base64_decode('%s'), true);
 function need_writable() {
   $f = '/cf/conf/config.xml';
-  if (!is_writable($f)) out(['ok'=>false, 'error'=>"cannot write $f as SSH user '" . trim(exec('/usr/bin/id -un')) . "' - use admin, or check disk space / read-only filesystem"]);
+  if (!is_writable($f)) out(['ok'=>false, 'error'=>"cannot write $f as SSH user '" . trim(exec('/usr/bin/id -un')) . "' - use admin or a sudo user (see Settings), or check disk space / read-only filesystem"]);
 }
 function save_or_fail($msg) {
   if (write_config($msg) === -1) out(['ok'=>false, 'error'=>'write_config failed - change NOT saved or applied']);
@@ -299,6 +299,10 @@ class SSH:
             return f.read().strip()
 
     def run(self, fw, remote_cmd, stdin=None, timeout=60):
+        # admin/root are uid 0 on pfSense; any other user needs the sudo package
+        # (NOPASSWD for /usr/local/bin/php and /bin/cat). -n fails fast, never prompts.
+        if (fw["user"] or "admin") not in ("admin", "root"):
+            remote_cmd = "/usr/local/bin/sudo -n " + remote_cmd
         cmd = ["ssh", "-i", self.key, "-p", str(fw["port"] or 22),
                "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=8",
                "-o", "ServerAliveInterval=10", "-o", "StrictHostKeyChecking=accept-new",
@@ -320,7 +324,7 @@ class SSH:
         return json.loads(text.rsplit("@@PFLEET@@", 1)[1].strip().splitlines()[0])
 
     def config_xml(self, fw):
-        rc, out, err = self.run(fw, "cat /conf/config.xml", timeout=90)
+        rc, out, err = self.run(fw, "/bin/cat /conf/config.xml", timeout=90)
         if rc != 0 or b"<pfsense" not in out[:4000]:
             msg = err.decode("utf-8", "replace").strip() or f"ssh exit {rc}"
             raise RuntimeError(msg.splitlines()[-1][:300])

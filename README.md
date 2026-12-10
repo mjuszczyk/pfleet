@@ -67,7 +67,7 @@ journalctl -u pfleet -f
 
 ## Security notes
 
-- `pfleet-data/` holds an SSH key with admin rights on every client firewall, plus full config backups (password hashes, VPN keys). Treat the server like a password vault: patch it, keep it off the internet, and back up `pfleet-data/`.
+- `pfleet-data/` holds an SSH key with root rights (admin, or a sudo user) on every client firewall, plus full config backups (password hashes, VPN keys). Treat the server like a password vault: patch it, keep it off the internet, and back up `pfleet-data/`.
 - Only let the web UI be reached over your VPN or management network. Use the TLS flags.
 - On each firewall, allow SSH only from this server's IP.
 
