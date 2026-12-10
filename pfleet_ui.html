@@ -71,7 +71,7 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
 <header><h1>pf<b>leet</b><span class="ver" id="ver"></span></h1>
 <nav id="nav">
  <button data-t="fleet" class="on">Fleet</button><button data-t="alerts">Alerts<span class="badge" id="alertcount" hidden></span></button>
- <button data-t="maint">Maintenance</button><button data-t="changes">Changes</button>
+ <button data-t="maint">Maintenance</button><button data-t="certs">Certificates</button><button data-t="changes">Changes</button>
  <button data-t="backups">Backups</button><button data-t="logs">Logs</button><button data-t="settings">Settings</button>
 </nav><div class="right"><span class="demo" id="demotag" hidden>DEMO</span><button class="b" id="logout">Sign out</button></div></header>
 <main>
@@ -100,6 +100,57 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
  <h2>Updates <button class="b" id="mt-check" style="margin-left:8px;text-transform:none;letter-spacing:0">Check all now</button></h2>
  <div class="card scroll"><table><thead><tr><th>Firewall</th><th>pfSense</th><th>Packages with updates</th><th>Checked</th></tr></thead><tbody id="mt-updates"></tbody></table></div>
  <div class="small dim" style="margin-top:6px">Checked every 12 hours. pfleet only reports updates — install them from the firewall's GUI.</div>
+</section>
+
+<!-- ============ CERTIFICATES ============ -->
+<section id="t-certs">
+ <div class="cols">
+  <div>
+   <h2>Issue an appliance certificate</h2>
+   <div class="card">
+    <div class="two">
+     <div><label class="f">Firewall</label><select id="cf-fw"></select></div>
+     <div><label class="f">Signing CA (internal, on that firewall)</label><select id="cf-ca"></select></div>
+    </div>
+    <label class="f">How</label>
+    <select id="cf-mode"><option value="generate">Generate a new key + CSR for the appliance</option><option value="csr">Sign a CSR the appliance generated</option></select>
+    <div id="cf-gen">
+     <div class="two">
+      <div><label class="f">Common name</label><input id="cf-cn" placeholder="nas.acme.lan"></div>
+      <div><label class="f">Key type</label><select id="cf-key"><option value="rsa2048">RSA 2048</option><option value="rsa3072">RSA 3072</option>
+       <option value="rsa4096">RSA 4096</option><option value="ec256">ECDSA P-256</option><option value="ec384">ECDSA P-384</option></select></div>
+      <div><label class="f">Organization</label><input id="cf-org" placeholder="optional"></div>
+      <div><label class="f">Department (OU)</label><input id="cf-ou" placeholder="optional"></div>
+     </div>
+     <div class="three">
+      <div><label class="f">City</label><input id="cf-city"></div>
+      <div><label class="f">State</label><input id="cf-state"></div>
+      <div><label class="f">Country</label><input id="cf-country" maxlength="2" placeholder="US"></div>
+     </div>
+    </div>
+    <div id="cf-csrbox" hidden>
+     <label class="f">CSR from the appliance (PEM)</label>
+     <textarea id="cf-csr" placeholder="-----BEGIN CERTIFICATE REQUEST-----"></textarea>
+    </div>
+    <label class="f">Other names / IPs it answers to (SANs; space, comma or one per line)</label>
+    <textarea id="cf-san" style="min-height:60px" placeholder="nas&#10;192.168.1.20"></textarea>
+    <div class="small dim" id="cf-sanhint" style="margin-top:4px">The common name is added automatically.</div>
+    <div class="three">
+     <div><label class="f">Lifetime (days)</label><input id="cf-days" value="397"></div>
+     <div><label class="f">Use</label><select id="cf-use"><option value="server">TLS server</option><option value="both">TLS server + client</option></select></div>
+     <div id="cf-pfxbox"><label class="f">PFX password (optional)</label><input id="cf-pfx" type="password" autocomplete="new-password" placeholder="for a .pfx bundle"></div>
+    </div>
+    <label class="f">Description in Cert Manager</label><input id="cf-descr" placeholder="defaults to the name + (pfleet)">
+    <label class="check small"><input type="checkbox" id="cf-store" checked> Keep a copy in the firewall's Cert Manager (tracks expiry on Maintenance)</label>
+    <div class="btns"><button class="b primary" id="cf-go">Issue certificate</button></div>
+    <div class="small dim" style="margin-top:8px">Browsers and Apple devices reject server certificates valid for more than 398 days. Devices must trust the CA — download it below and install it on them.</div>
+   </div>
+  </div>
+  <div>
+   <h2>Result</h2>
+   <div class="card" id="cf-out"><span class="dim">Issued certificates appear here. The private key is shown once — pfleet doesn't keep it.</span></div>
+  </div>
+ </div>
 </section>
 
 <!-- ============ CHANGES ============ -->
@@ -222,6 +273,17 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
    <h2>Firewalls</h2>
    <div class="card"><table><tbody id="s-list"></tbody></table></div>
 
+   <h2>pfleet password</h2>
+   <div class="card">
+    <div class="three">
+     <div><label class="f">Current password</label><input id="pw-cur" type="password" autocomplete="current-password"></div>
+     <div><label class="f">New password (6+ characters)</label><input id="pw-new" type="password" autocomplete="new-password" minlength="6"></div>
+     <div><label class="f">New password again</label><input id="pw-new2" type="password" autocomplete="new-password"></div>
+    </div>
+    <div class="btns"><button class="b primary" id="pw-save">Change password</button></div>
+    <div class="small dim" style="margin-top:6px">Signs out every other session.</div>
+   </div>
+
    <h2>Alerts</h2>
    <div class="card" id="set-alerts">
     <label class="f">Send alerts to (email, comma separated)</label><input data-k="alert_email" placeholder="noc@example.com">
@@ -314,7 +376,7 @@ let TAB='fleet';
 $$('#nav button').forEach(b=>b.onclick=()=>{TAB=b.dataset.t;$$('#nav button').forEach(x=>x.classList.toggle('on',x===b));
   $$('section').forEach(s=>s.classList.toggle('on',s.id==='t-'+TAB));
   if(TAB==='changes')loadHistory(); if(TAB==='backups'){loadBackups();loadSettings()} if(TAB==='logs'){loadLogs();loadSettings()}
-  if(TAB==='settings'){loadKey();loadSettings()} if(TAB==='alerts')loadAlerts(); if(TAB==='maint')loadMaint();});
+  if(TAB==='settings'){loadKey();loadSettings()} if(TAB==='alerts')loadAlerts(); if(TAB==='maint')loadMaint(); if(TAB==='certs')certForm();});
 $('#logout').onclick=async()=>{await api('logout',{}).catch(()=>{});location.reload()};
 
 // ---------- fleet
@@ -430,7 +492,7 @@ function resultsHtml(res){
 function showResults(res){$('#pushres').innerHTML=resultsHtml(res)}
 async function loadHistory(){
   try{const rows=await api('api/changes');
-   $('#history').innerHTML=rows.map(r=>{const canUndo=r.kind!=='undo'&&!r.undone&&r.results.some(x=>x.ok&&x.applied);
+   $('#history').innerHTML=rows.map(r=>{const canUndo=r.kind!=='undo'&&r.kind!=='cert'&&!r.undone&&r.results.some(x=>x.ok&&x.applied);
     return `<tr><td class="small dim" style="white-space:nowrap">${when(r.ts)}</td><td>${esc(r.summary)}${r.undone?` <span class="chip">undone ${when(r.undone)}</span>`:''}</td>
     <td class="small">${r.results.map(x=>`<div>${esc(x.fw)}: ${x.ok?`<span class="okc">${esc(x.action)}</span>`:`<span class="err">${esc(x.error)}</span>`}</div>`).join('')}</td>
     <td>${canUndo?`<button class="b" onclick="undoPreview(${r.id})">Undo…</button>`:''}</td></tr>`}).join('')
@@ -593,6 +655,63 @@ $('#s-save').onclick=async()=>{
 async function delFw(id,btn){
   if(btn.dataset.sure!=='1'){btn.dataset.sure='1';btn.textContent='Sure?';btn.classList.add('danger');setTimeout(()=>{btn.dataset.sure='';btn.textContent='Remove';btn.classList.remove('danger')},3000);return}
   try{await api('api/firewalls/delete',{id});toast('Removed (backups kept on disk)');loadFleet()}catch(e){toast(e.message,1)}
+}
+
+// ---------- password
+$('#pw-save').onclick=async()=>{
+  const cur=$('#pw-cur').value,n=$('#pw-new').value;
+  if(n.length<6)return toast('New password must be at least 6 characters',1);
+  if(n!==$('#pw-new2').value)return toast('New passwords differ',1);
+  const b=$('#pw-save');b.disabled=true;
+  try{await api('api/password',{current:cur,new:n});['#pw-cur','#pw-new','#pw-new2'].forEach(i=>$(i).value='');toast('Password changed')}catch(e){toast(e.message,1)}
+  b.disabled=false;
+};
+
+// ---------- certificates
+function certForm(){
+  const sel=$('#cf-fw'),keep=sel.value;
+  sel.innerHTML=FLEET.map(f=>`<option value="${f.id}">${esc(f.client?f.client+' / ':'')}${esc(f.name)}</option>`).join('')||'<option value="">No firewalls yet</option>';
+  if(keep&&FLEET.some(f=>String(f.id)===keep))sel.value=keep;
+  certCAs();
+}
+function certCAs(){
+  const f=FLEET.find(x=>String(x.id)===$('#cf-fw').value),keep=$('#cf-ca').value;
+  const cas=((f&&f.health&&f.health.data&&f.health.data.certs)||[]).filter(c=>c.kind==='ca');
+  $('#cf-ca').innerHTML=cas.map(c=>`<option value="${esc(c.refid)}" ${c.key===false?'disabled':''}>${esc(c.descr)}${c.key===false?' (no key — can\'t sign)':''}</option>`).join('')
+    ||'<option value="">No CA found (create one in System → Cert Manager)</option>';
+  if(keep&&cas.some(c=>c.refid===keep&&c.key!==false))$('#cf-ca').value=keep;
+  else{const first=cas.find(c=>c.key!==false);if(first)$('#cf-ca').value=first.refid}
+}
+$('#cf-fw').onchange=certCAs;
+$('#cf-mode').onchange=()=>{const g=$('#cf-mode').value==='generate';$('#cf-gen').hidden=!g;$('#cf-csrbox').hidden=g;$('#cf-pfxbox').hidden=!g;
+  $('#cf-sanhint').textContent=g?'The common name is added automatically.':'Required: SANs are not copied from the CSR, so list every name and IP here.'};
+function download(name,data,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
+let ISSUED=null;
+$('#cf-go').onclick=async()=>{
+  const g=$('#cf-mode').value==='generate',b=$('#cf-go');
+  const body={fw_id:+$('#cf-fw').value,caref:$('#cf-ca').value,mode:$('#cf-mode').value,san:$('#cf-san').value,days:$('#cf-days').value,
+    use:$('#cf-use').value,descr:$('#cf-descr').value,store:$('#cf-store').checked};
+  if(g)Object.assign(body,{cn:$('#cf-cn').value,keytype:$('#cf-key').value,org:$('#cf-org').value,ou:$('#cf-ou').value,
+    city:$('#cf-city').value,state:$('#cf-state').value,country:$('#cf-country').value,pfx_pass:$('#cf-pfx').value});
+  else body.csr=$('#cf-csr').value;
+  b.disabled=true;$('#cf-out').innerHTML='<span class="dim">Backing up the firewall and signing…</span>';
+  try{ISSUED=await api('api/cert/sign',body);renderIssued();$('#cf-pfx').value='';loadFleet().catch(()=>{})}
+  catch(e){$('#cf-out').innerHTML=`<p class="err">${esc(e.message)}</p>`}
+  b.disabled=false;
+};
+function renderIssued(){
+  const r=ISSUED,base=(r.subject.match(/CN=([^/,]+)/)||[,'appliance'])[1].replace(/[^\w.-]/g,'_');
+  const block=(id,title,pem,file)=>pem?`<label class="f">${title}</label><textarea readonly id="${id}" style="min-height:110px">${esc(pem)}</textarea>
+    <div class="btns" style="margin-top:4px"><button class="b" onclick="download('${file}',$('#${id}').value,'application/x-pem-file')">Download ${file}</button>
+    <button class="b" onclick="navigator.clipboard?.writeText($('#${id}').value);toast('Copied')">Copy</button></div>`:'';
+  $('#cf-out').innerHTML=`<p class="small"><b class="okc">Issued</b> ${esc(r.subject)} by <b>${esc(r.ca)}</b> on ${esc(r.fw)} ·
+    serial ${esc(r.serial)} · expires ${new Date(r.expires*1000).toLocaleDateString()}${r.refid?' · saved in Cert Manager':''}</p>
+    ${r.note?`<div class="small dim">${esc(r.note)}</div>`:''}
+    ${r.key?'<div class="notice">Save the private key now. pfleet doesn\'t keep it'+(r.refid?' (a copy is in the firewall\'s Cert Manager).':'.')+'</div>':''}
+    ${block('cf-o-crt','Certificate',r.cert,base+'.crt')}${block('cf-o-key','Private key',r.key,base+'.key')}
+    ${block('cf-o-chain','CA chain (install on devices that must trust it)',r.chain,'ca-chain.crt')}
+    ${r.cert&&r.chain?`<div class="btns"><button class="b" onclick="download('${base}-fullchain.crt',ISSUED.cert+ISSUED.chain,'application/x-pem-file')">Download full chain (cert + CA)</button></div>`:''}
+    ${r.pfx?`<div class="btns"><button class="b primary" onclick="download('${base}.pfx',Uint8Array.from(atob(ISSUED.pfx),c=>c.charCodeAt(0)),'application/x-pkcs12')">Download ${base}.pfx</button></div>`:''}`;
 }
 
 // ---------- refresh loop

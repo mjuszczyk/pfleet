@@ -5,6 +5,7 @@ One Python program that runs on a Linux server and manages your pfSense firewall
 - **Fleet**: health of every firewall (version, CPU, memory, disk, uptime, gateways), grouped by client.
 - **Alerts**: email and/or webhook (Slack, Mattermost, Discord, ntfy) when a firewall stops answering, a gateway goes down, disk fills up, a certificate is about to expire, a scheduled backup fails, or a config is changed outside pfleet. A second message is sent when the problem clears.
 - **Maintenance**: certificate expiry across the fleet (webGUI, CAs, VPN certs), plus pending pfSense and package updates, checked every 12 hours.
+- **Certificates**: issues certificates for appliances (NAS, printers, switches, iDRAC/iLO…) from a firewall's internal CA. Either pfleet generates the key and CSR, or you paste a CSR the appliance made. Download PEM files, the CA chain, or a password-protected `.pfx`.
 - **Backups**: pulls `config.xml` every 6 hours and saves a copy only when the config has changed. Shows what changed between copies. Old backups are pruned on a retention policy, and each new backup can be copied off-site, encrypted with [age](https://age-encryption.org).
 - **Changes**: creates, updates and deletes aliases and firewall rules on many firewalls at once. A preview shows what each firewall would do before anything changes. Each firewall is backed up before the change and again after it. Any applied change can be undone from the history.
 - **Logs**: every firewall sends its firewall log here. A live view, plus a searchable history (by firewall, IP, port, action and time) kept for 14 days by default, with CSV export.
@@ -82,6 +83,20 @@ Set an email address and SMTP server, or a webhook URL, or both, then press **Se
 | Backup failed | a scheduled backup fails on a firewall that otherwise answers | yes |
 | Config changed outside pfleet | a backup finds a change pfleet didn't make; shows pfSense's own description of who changed what | one-off notice |
 | Off-site copy failing | the off-site copy fails | yes |
+
+## Appliance certificates
+
+On **Certificates**, pick a firewall and one of its internal CAs (created in **System → Cert Manager → CAs**; imported CAs without a private key can't sign).
+
+- **Generate a new key + CSR**: enter the common name and any other names/IPs. The key is made on the firewall, signed, and returned to your browser with the certificate and CA chain. Set a PFX password to also get a `.pfx`.
+- **Sign a CSR from the appliance**: paste its CSR. List every name and IP in the SAN box: SANs in the CSR are not copied, so pfleet decides exactly what gets signed.
+- **Keep a copy in Cert Manager** (on by default) stores the certificate on the firewall, so its expiry shows on **Maintenance** and in alerts. Leave it off to keep nothing on the firewall but the CA's serial number.
+- The private key is shown once. pfleet never stores it. The firewall is backed up before and after, like any change. Revoke or delete a certificate in the firewall's Cert Manager.
+- Keep lifetimes at 398 days or less for anything a browser or Apple device connects to. Devices need the CA installed as trusted. Download it with the certificate.
+
+## Changing the pfleet password
+
+**Settings → pfleet password**, or on the server `python3 pfleet.py --set-password`. At least 6 characters. Changing it in the web UI signs out every other session.
 
 ## Backup retention and off-site copies
 

@@ -13,6 +13,7 @@ Talks to each firewall over SSH (key auth, nothing to install on the boxes).
   * Alerts             - email / webhook when a box is down, a gateway is down, disk is full,
                          a certificate is expiring, a backup fails or config changes outside pfleet
   * Maintenance        - certificate expiry and pending pfSense / package updates across the fleet
+  * Certificates       - issue appliance certificates from a firewall's internal CA (new key or pasted CSR)
   * Retention/off-site - prunes old backups; optional age-encrypted copy to a dir or ssh host
 
 Python 3.8+ standard library and the `ssh` / `ssh-keygen` commands only.
@@ -55,7 +56,7 @@ from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.2"
+VERSION = "0.3"
 
 # ============================================================== validation ==
 
@@ -65,6 +66,7 @@ HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-:]{0,252}$")         # never sta
 USER_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 ALIAS_RE = re.compile(r"^(?=.*[A-Za-z])[A-Za-z0-9_]{1,31}$")
 IFACE_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
+MIN_PASSWORD = 6
 FQDN_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$")
 
 
@@ -205,6 +207,82 @@ def validate_change(kind, p):
         return {"interface": iface, "descr": descr}, f"delete rule \"{descr}\" on {iface}"
 
     raise Invalid("unknown change type")
+
+
+DNSNAME_RE = re.compile(r"^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
+REFID_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+CSR_RE = re.compile(r"^-----BEGIN (NEW )?CERTIFICATE REQUEST-----\s+[A-Za-z0-9+/=\s]+-----END (NEW )?CERTIFICATE REQUEST-----$")
+KEY_TYPES = {"rsa2048": ("rsa", 2048), "rsa3072": ("rsa", 3072), "rsa4096": ("rsa", 4096),
+             "ec256": ("ec", "prime256v1"), "ec384": ("ec", "secp384r1")}
+CERT_USES = {"server": "serverAuth", "both": "serverAuth,clientAuth"}
+
+
+def validate_cert(p):
+    """Appliance certificate request -> (payload for the firewall, human summary)."""
+    mode = p.get("mode")
+    if mode not in ("generate", "csr"):
+        raise Invalid("mode must be generate or csr")
+    caref = (p.get("caref") or "").strip()
+    if not REFID_RE.match(caref):
+        raise Invalid("pick a CA")
+    cn = (p.get("cn") or "").strip()
+    sans = [s for s in re.split(r"[\s,]+", p.get("san") or "") if s]
+    if mode == "generate":
+        if not (is_ip(cn) or DNSNAME_RE.match(cn)) or len(cn) > 64:
+            raise Invalid("common name must be a hostname, FQDN or IP (max 64 characters)")
+        if cn not in sans:
+            sans.insert(0, cn)  # browsers only look at SANs
+    elif not sans:
+        raise Invalid("list the names / IPs the appliance answers to (SANs) - they aren't copied from the CSR")
+    if len(sans) > 50:
+        raise Invalid("at most 50 SAN entries")
+    san = []
+    for s in sans:
+        if is_ip(s):
+            san.append("IP:" + str(ipaddress.ip_address(s)))
+        elif DNSNAME_RE.match(s) and len(s) <= 253:
+            san.append("DNS:" + s.lower())
+        else:
+            raise Invalid(f"'{s}' is not a valid hostname or IP")
+    days = str(p.get("days") or "397").strip()
+    if not days.isdigit() or not 1 <= int(days) <= 3650:
+        raise Invalid("lifetime must be 1 to 3650 days")
+    use = p.get("use") or "server"
+    if use not in CERT_USES:
+        raise Invalid("bad certificate use")
+    payload = {"mode": mode, "caref": caref, "days": int(days), "san": ", ".join(san), "eku": CERT_USES[use],
+               "store": bool(p.get("store")), "descr": clean_text(p.get("descr")), "csr": "", "dn": {},
+               "keytype": "", "keysize": 0, "pfx_pass": ""}
+    if mode == "generate":
+        kt = p.get("keytype") or "rsa2048"
+        if kt not in KEY_TYPES:
+            raise Invalid("bad key type")
+        payload["keytype"], payload["keysize"] = KEY_TYPES[kt]
+        dn = {"commonName": cn}
+        for k, f in (("org", "organizationName"), ("ou", "organizationalUnitName"),
+                     ("city", "localityName"), ("state", "stateOrProvinceName")):
+            v = clean_text(p.get(k), 64)
+            if v:
+                dn[f] = v
+        country = (p.get("country") or "").strip().upper()
+        if country:
+            if not re.match(r"^[A-Z]{2}$", country):
+                raise Invalid("country is a 2-letter code like US")
+            dn["countryName"] = country
+        payload["dn"] = dn
+        pw = p.get("pfx_pass") or ""
+        if len(pw) > 128 or any(ord(c) < 32 for c in pw):
+            raise Invalid("PFX password: up to 128 printable characters")
+        payload["pfx_pass"] = pw
+        name = cn
+    else:
+        csr = (p.get("csr") or "").strip().replace("\r", "")
+        if len(csr) > 20000 or not CSR_RE.match(csr):
+            raise Invalid("paste the whole CSR, from -----BEGIN CERTIFICATE REQUEST----- to the END line")
+        payload["csr"] = csr + "\n"
+        name = sans[0]
+    payload["descr"] = payload["descr"] or f"{name} (pfleet)"
+    return payload, f"certificate {name} ({'signed CSR' if mode == 'csr' else 'new key'}, {days} days)"
 
 
 # ---------------------------------------------------------------- settings --
@@ -360,7 +438,7 @@ foreach (['ca'=>'ca', 'cert'=>'cert'] as $sect => $kind) {
     if (!is_array($c) || empty($c['crt'])) continue;
     $x = @openssl_x509_parse(base64_decode($c['crt']));
     if (!$x) continue;
-    $o['certs'][] = ['refid'=>(string)($c['refid'] ?? ''), 'descr'=>(string)($c['descr'] ?? ''), 'kind'=>$kind,
+    $o['certs'][] = ['refid'=>(string)($c['refid'] ?? ''), 'descr'=>(string)($c['descr'] ?? ''), 'kind'=>$kind, 'key'=>!empty($c['prv']),
                      'expires'=>(int)($x['validTo_time_t'] ?? 0), 'gui'=>($c['refid'] ?? '') === $gui && $gui !== ''];
     if (count($o['certs']) >= 200) break 2;
   }
@@ -545,6 +623,86 @@ filter_configure();
 out(['ok'=>true, 'action'=>'create', 'applied'=>true, 'note'=>"put back at #" . ($pos + 1) . " on $if"]);
 """
 
+# Issue a certificate from one of the firewall's internal CAs: either make a new key + CSR here,
+# or sign a CSR the appliance generated. SANs come from pfleet (validated), never from the CSR.
+PHP["cert_sign"] = r"""
+$cas = config_get_path('ca', []); if (!is_array($cas)) $cas = [];
+$ci = null;
+foreach ($cas as $i => $c) if (is_array($c) && ($c['refid'] ?? '') === $P['caref']) { $ci = $i; break; }
+if ($ci === null) out(['ok'=>false, 'error'=>'that CA is not on this firewall']);
+$ca = $cas[$ci];
+if (empty($ca['prv'])) out(['ok'=>false, 'error'=>"CA '" . ($ca['descr'] ?? '') . "' has no private key here, so it can't sign"]);
+$cacrt = base64_decode($ca['crt']); $cakey = base64_decode($ca['prv']);
+$cx = @openssl_x509_parse($cacrt);
+if (!$cx) out(['ok'=>false, 'error'=>'CA certificate is unreadable']);
+$until = time() + $P['days'] * 86400;
+if ($until > (int)$cx['validTo_time_t'])
+  out(['ok'=>false, 'error'=>'lifetime runs past the CA expiry (' . date('Y-m-d', (int)$cx['validTo_time_t']) . ') - shorten it']);
+$chain = [$cacrt]; $ref = (string)($ca['caref'] ?? ''); $n = 0;
+while ($ref !== '' && $n++ < 8) {
+  $up = null; foreach ($cas as $c) if (is_array($c) && ($c['refid'] ?? '') === $ref) { $up = $c; break; }
+  if (!$up) break;
+  $chain[] = base64_decode($up['crt']); $ref = (string)($up['caref'] ?? '');
+}
+$gen = $P['mode'] === 'generate';
+if ($gen) $rsa = $P['keytype'] === 'rsa';
+else {
+  $pub = @openssl_csr_get_public_key($P['csr']);
+  if (!$pub) out(['ok'=>false, 'error'=>'that is not a valid CSR']);
+  $det = openssl_pkey_get_details($pub);
+  $rsa = ($det['type'] ?? -1) === OPENSSL_KEYTYPE_RSA;
+  if ($rsa && ($det['bits'] ?? 0) < 2048) out(['ok'=>false, 'error'=>'CSR key is RSA ' . $det['bits'] . ' bits - 2048 is the minimum']);
+}
+$cnf = tempnam('/tmp', 'pfleet');
+register_shutdown_function(function() use ($cnf) { @unlink($cnf); });
+file_put_contents($cnf, "[ req ]\ndistinguished_name = dn\n[ dn ]\n[ ext ]\nbasicConstraints = critical, CA:FALSE\n"
+  . "keyUsage = critical, digitalSignature" . ($rsa ? ", keyEncipherment" : "") . "\n"
+  . "extendedKeyUsage = {$P['eku']}\nsubjectKeyIdentifier = hash\nauthorityKeyIdentifier = keyid, issuer\n"
+  . "subjectAltName = {$P['san']}\n");
+$opt = ['config'=>$cnf, 'digest_alg'=>'sha256', 'x509_extensions'=>'ext'];
+$key = null; $prv = '';
+if ($gen) {
+  $ko = ['config'=>$cnf];
+  if ($rsa) $ko += ['private_key_type'=>OPENSSL_KEYTYPE_RSA, 'private_key_bits'=>(int)$P['keysize']];
+  else $ko += ['private_key_type'=>OPENSSL_KEYTYPE_EC, 'curve_name'=>$P['keysize']];
+  $key = openssl_pkey_new($ko);
+  if (!$key) out(['ok'=>false, 'error'=>'key generation failed: ' . openssl_error_string()]);
+  openssl_pkey_export($key, $prv, null, ['config'=>$cnf]);
+  $csr = openssl_csr_new($P['dn'], $key, $opt);
+  if (!$csr) out(['ok'=>false, 'error'=>'CSR generation failed: ' . openssl_error_string()]);
+} else $csr = $P['csr'];
+$random = !empty($ca['randomserial']);
+$serial = $random ? random_int(1, PHP_INT_MAX) : (int)($ca['serial'] ?? 0) + 1;
+$write = $P['store'] || !$random;
+if ($write) need_writable();
+$crt = openssl_csr_sign($csr, $cacrt, $cakey, (int)$P['days'], $opt, $serial);
+if (!$crt) out(['ok'=>false, 'error'=>'signing failed: ' . openssl_error_string()]);
+openssl_x509_export($crt, $pem);
+$x = openssl_x509_parse($pem);
+$o = ['ok'=>true, 'action'=>'create', 'cert'=>$pem, 'key'=>$prv, 'chain'=>implode('', $chain), 'pfx'=>'',
+      'serial'=>(string)$serial, 'subject'=>(string)($x['name'] ?? ''), 'expires'=>(int)($x['validTo_time_t'] ?? 0),
+      'ca'=>(string)($ca['descr'] ?? ''), 'refid'=>''];
+if ($gen && $P['pfx_pass'] !== '') {
+  if (openssl_pkcs12_export($pem, $p12, $key, $P['pfx_pass'], ['extracerts'=>$chain, 'friendly_name'=>$P['dn']['commonName']]))
+    $o['pfx'] = base64_encode($p12);
+  else $o['note'] = 'PFX export failed: ' . openssl_error_string();
+}
+if ($write) {
+  if (!$random) { $cas[$ci]['serial'] = (string)$serial; config_set_path('ca', $cas); }
+  if ($P['store']) {
+    $certs = config_get_path('cert', []); if (!is_array($certs)) $certs = [];
+    $o['refid'] = uniqid();
+    $e = ['refid'=>$o['refid'], 'descr'=>$P['descr'], 'type'=>'server', 'caref'=>$P['caref'], 'crt'=>base64_encode($pem)];
+    if ($prv !== '') $e['prv'] = base64_encode($prv);
+    $certs[] = $e;
+    config_set_path('cert', $certs);
+  }
+  save_or_fail("pfleet: issue certificate {$P['descr']}");
+  $o['applied'] = true;
+}
+out($o);
+"""
+
 
 class SSH:
     def __init__(self, data_dir):
@@ -630,7 +788,7 @@ class DemoSSH:
             "boot": time.time() - random.randint(3600, 90 * 86400),
             "certs": [{"refid": "gui1", "descr": "webConfigurator default", "kind": "cert",
                        "expires": int(time.time() + random.choice([9, 21, 140, 300]) * 86400), "gui": True},
-                      {"refid": "ca1", "descr": "OpenVPN CA", "kind": "ca",
+                      {"refid": "ca1", "descr": "OpenVPN CA", "kind": "ca", "key": True,
                        "expires": int(time.time() + random.randint(400, 3000) * 86400), "gui": False},
                       {"refid": "vpn1", "descr": "OpenVPN server", "kind": "cert",
                        "expires": int(time.time() + random.choice([45, 200, 700]) * 86400), "gui": False}],
@@ -724,6 +882,24 @@ class DemoSSH:
                 return {"ok": True, "action": "delete", "applied": True, "pos": pos,
                         "rule": {"interface": p["interface"], "descr": p["descr"], "tracker": ""},
                         "note": f"removed rule #{pos + 1}"}
+            if kind == "cert_sign":
+                ca = next((c for c in st["certs"] if c["refid"] == p["caref"] and c["kind"] == "ca"), None)
+                if not ca:
+                    return {"ok": False, "error": "that CA is not on this firewall"}
+                fake = lambda what: f"-----BEGIN {what}-----\nZGVtbyBtb2RlIC0gbm90IGEgcmVhbCB7d2hhdH0=\n-----END {what}-----\n"  # noqa: E731
+                serial = str(random.randint(1000, 999999))
+                cn = p["dn"].get("commonName") or p["san"].split(", ")[0].split(":", 1)[1]
+                refid = ""
+                if p["store"]:
+                    refid = "demo" + serial
+                    st["certs"].append({"refid": refid, "descr": p["descr"], "kind": "cert", "key": False,
+                                        "expires": int(time.time() + p["days"] * 86400), "gui": False})
+                return {"ok": True, "action": "create", "applied": p["store"], "serial": serial,
+                        "subject": f"/CN={cn}", "expires": int(time.time() + p["days"] * 86400), "ca": ca["descr"],
+                        "refid": refid, "cert": fake("CERTIFICATE"), "chain": fake("CERTIFICATE"),
+                        "key": fake("PRIVATE KEY") if p["mode"] == "generate" else "",
+                        "pfx": base64.b64encode(b"demo pfx").decode() if p["pfx_pass"] else "",
+                        "note": "demo mode - these are placeholders, not real certificates"}
             if kind == "rule_restore":
                 d = p["rule"].get("descr", "")
                 if d in st["rules"]:
@@ -1164,6 +1340,27 @@ class Fleet:
                       (time.time(), kind, summary, json.dumps(payload), json.dumps(results)))
         return {"summary": summary, "dry": dry, "results": results}
 
+    def sign_cert(self, p):
+        """Issue an appliance certificate from a firewall's internal CA. Keys are returned, never stored here."""
+        payload, summary = validate_cert(p)
+        fw = self.get(int(p.get("fw_id") or 0))
+        r = {"fw": fw["name"], "fw_id": fw["id"], "kind": "cert"}
+        with self.push_lock:
+            b = self.backup(fw, "before change")  # the CA serial / Cert Manager may change
+            r["backup"] = b.get("saved") or b.get("skipped")
+            res = self.ssh.call(fw, "cert_sign", payload)
+            if res.get("applied"):
+                self.safe_backup(fw, "after change")
+        if not res.get("ok"):
+            raise Invalid(res.get("error") or "signing failed")
+        public = {k: res.get(k) for k in ("ok", "action", "applied", "serial", "subject", "expires", "ca", "refid")}
+        public["note"] = f"serial {res.get('serial')}" + (", saved in Cert Manager" if res.get("refid") else "")
+        self.db.x("INSERT INTO changes(ts, kind, summary, params, results) VALUES(?,?,?,?,?)",
+                  (time.time(), "cert", summary,
+                   json.dumps({k: v for k, v in payload.items() if k not in ("csr", "pfx_pass")}),
+                   json.dumps([dict(r, **public)])))
+        return dict(r, **res, summary=summary)
+
     def undo_plan(self, change_id):
         rows = self.db.q("SELECT * FROM changes WHERE id=?", (change_id,))
         if not rows:
@@ -1171,6 +1368,8 @@ class Fleet:
         ch = rows[0]
         if ch["kind"] == "undo":
             raise Invalid("an undo can't be undone - make the change again instead")
+        if ch["kind"] == "cert":
+            raise Invalid("issued certificates aren't undone - delete or revoke it in the firewall's Cert Manager")
         if ch.get("undone"):
             raise Invalid("this change was already undone")
         p, ops, skipped = json.loads(ch["params"]), [], []
@@ -1496,6 +1695,10 @@ class Auth:
         with self.lock:
             self.sessions.pop(tok, None)
 
+    def drop_others(self, keep):
+        with self.lock:
+            self.sessions = {t: e for t, e in self.sessions.items() if t == keep}
+
 
 # ==================================================================== web ==
 
@@ -1706,6 +1909,20 @@ def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier
                                                      p.get("targets") or [], bool(p.get("dry", True))))
                 if u.path == "/api/undo":
                     return self.send(200, fleet.undo(int(p.get("id") or 0), bool(p.get("dry", True))))
+                if u.path == "/api/password":
+                    if demo:
+                        raise Invalid("the password can't be changed in demo mode")
+                    new = p.get("new") or ""
+                    if not auth.check(p.get("current") or ""):
+                        time.sleep(1.5)
+                        raise Invalid("current password is wrong")
+                    if len(new) < MIN_PASSWORD:
+                        raise Invalid(f"new password must be at least {MIN_PASSWORD} characters")
+                    auth.set_password(new)
+                    auth.drop_others(self.token())
+                    return self.send(200, {"ok": True})
+                if u.path == "/api/cert/sign":
+                    return self.send(200, fleet.sign_cert(p))
                 if u.path == "/api/settings":
                     settings.set_many(validate_settings(p))
                     return self.send(200, {"ok": True})
@@ -1770,8 +1987,8 @@ def main():
 
     if a.set_password:
         pw = getpass.getpass("New pfleet password: ")
-        if not pw:
-            sys.exit("password can't be empty")
+        if len(pw) < MIN_PASSWORD:
+            sys.exit(f"password must be at least {MIN_PASSWORD} characters")
         if pw != getpass.getpass("Again: "):
             sys.exit("passwords differ")
         auth.set_password(pw)
