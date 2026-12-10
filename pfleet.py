@@ -893,6 +893,7 @@ def main():
     ap.add_argument("--backup-hours", type=float, default=6, help="hours between scheduled backups")
     ap.add_argument("--set-password", action="store_true")
     ap.add_argument("--demo", action="store_true", help="fake fleet; touches nothing")
+    ap.add_argument("--version", action="version", version=f"pfleet {VERSION}")
     a = ap.parse_args()
 
     os.umask(0o077)  # db, keys, backups: owner only

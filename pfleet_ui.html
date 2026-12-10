@@ -9,6 +9,7 @@
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif}
 header{display:flex;align-items:center;gap:6px;padding:10px 16px;border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--bg);z-index:5;flex-wrap:wrap}
 h1{font-size:18px;margin:0 14px 0 0}h1 b{color:var(--accent)}
+.ver{font-size:11px;font-weight:400;color:var(--dim);margin-left:6px}
 nav{display:flex;gap:2px;flex-wrap:wrap;flex:1}
 nav button{background:none;border:0;color:var(--dim);padding:7px 12px;border-radius:7px;cursor:pointer;font:inherit}
 nav button.on{background:var(--panel2);color:var(--text)}
@@ -63,7 +64,7 @@ pre.diff{background:var(--bg);border:1px solid var(--line);border-radius:8px;pad
 ol.steps{padding-left:20px;margin:6px 0}ol.steps li{margin:4px 0}
 code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px}
 </style></head><body>
-<header><h1>pf<b>leet</b></h1>
+<header><h1>pf<b>leet</b><span class="ver" id="ver"></span></h1>
 <nav id="nav">
  <button data-t="fleet" class="on">Fleet</button><button data-t="changes">Changes</button>
  <button data-t="backups">Backups</button><button data-t="logs">Logs</button><button data-t="settings">Settings</button>
@@ -223,7 +224,7 @@ function status(f){
   return ['green','healthy'];
 }
 async function loadFleet(){
-  const d=await api('api/fleet'); FLEET=d.firewalls; POLL=d.poll; $('#demotag').hidden=!d.demo;
+  const d=await api('api/fleet'); FLEET=d.firewalls; POLL=d.poll; $('#demotag').hidden=!d.demo; $('#ver').textContent=d.version?'v'+d.version:'';
   renderFleet(); renderTargets(); fillSelects(); renderSettingsList();
 }
 function groupBy(list){const g={};list.forEach(f=>(g[f.client||'No client']=g[f.client||'No client']||[]).push(f));return g}
