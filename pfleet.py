@@ -187,6 +187,13 @@ require_once("config.inc"); require_once("util.inc"); require_once("filter.inc")
 function out($o) { echo "\n@@PFLEET@@" . json_encode($o) . "\n"; exit(0); }
 if (!function_exists('config_get_path')) out(['ok'=>false,'error'=>'pfSense too old (needs Plus 23.01+ / CE 2.7+)']);
 $P = json_decode(base64_decode('%s'), true);
+function need_writable() {
+  $f = '/cf/conf/config.xml';
+  if (!is_writable($f)) out(['ok'=>false, 'error'=>"cannot write $f as SSH user '" . trim(exec('/usr/bin/id -un')) . "' - use admin, or check disk space / read-only filesystem"]);
+}
+function save_or_fail($msg) {
+  if (write_config($msg) === -1) out(['ok'=>false, 'error'=>'write_config failed - change NOT saved or applied']);
+}
 """
 
 PHP = {}
@@ -215,6 +222,7 @@ out($o);
 """
 
 PHP["alias"] = r"""
+need_writable();
 $aliases = config_get_path('aliases/alias', []); if (!is_array($aliases)) $aliases = [];
 $idx = null;
 foreach ($aliases as $i => $a) if (($a['name'] ?? '') === $P['name']) { $idx = $i; break; }
@@ -235,12 +243,13 @@ $entry = ['name'=>$P['name'], 'type'=>$P['type'], 'address'=>implode(' ', $P['en
           'descr'=>$P['descr'], 'detail'=>implode('||', array_fill(0, count($P['entries']), 'pfleet'))];
 if ($idx === null) $aliases[] = $entry; else $aliases[$idx] = array_merge($aliases[$idx], $entry);
 config_set_path('aliases/alias', $aliases);
-write_config("pfleet: $action alias {$P['name']}");
+save_or_fail("pfleet: $action alias {$P['name']}");
 filter_configure();
 out(['ok'=>true, 'action'=>$action, 'applied'=>true, 'before'=>$before, 'after'=>$after]);
 """
 
 PHP["rule"] = r"""
+need_writable();
 $if = $P['interface'];
 if (!config_get_path("interfaces/$if")) out(['ok'=>false, 'error'=>"no interface '$if' here"]);
 $names = [];
@@ -271,7 +280,7 @@ if (is_array($seps) && $seps) {
     if (isset($s['row'][0]) && preg_match('/^fr(\d+)$/', $s['row'][0], $m)) $seps[$k]['row'][0] = 'fr' . ($m[1] + 1);
   config_set_path("filter/separator/$if", $seps);
 }
-write_config("pfleet: add rule {$P['descr']}");
+save_or_fail("pfleet: add rule {$P['descr']}");
 filter_configure();
 out(['ok'=>true, 'action'=>'create', 'applied'=>true, 'note'=>"added at the top of $if"]);
 """
