@@ -217,17 +217,11 @@ KEY_TYPES = {"rsa2048": ("rsa", 2048), "rsa3072": ("rsa", 3072), "rsa4096": ("rs
 CERT_USES = {"server": "serverAuth", "both": "serverAuth,clientAuth"}
 
 
-def validate_cert(p):
-    """Appliance certificate request -> (payload for the firewall, human summary)."""
-    mode = p.get("mode")
-    if mode not in ("generate", "csr"):
-        raise Invalid("mode must be generate or csr")
-    caref = (p.get("caref") or "").strip()
-    if not REFID_RE.match(caref):
-        raise Invalid("pick a CA")
-    cn = (p.get("cn") or "").strip()
-    sans = [s for s in re.split(r"[\s,]+", p.get("san") or "") if s]
-    if mode == "generate":
+def cert_names(cn, raw, need_cn=True):
+    """Validate a common name + SAN list -> (cn, 'DNS:a, IP:b' for openssl, first name)."""
+    cn = (cn or "").strip()
+    sans = [s for s in re.split(r"[\s,]+", raw or "") if s]
+    if need_cn:
         if not (is_ip(cn) or DNSNAME_RE.match(cn)) or len(cn) > 64:
             raise Invalid("common name must be a hostname, FQDN or IP (max 64 characters)")
         if cn not in sans:
@@ -244,13 +238,25 @@ def validate_cert(p):
             san.append("DNS:" + s.lower())
         else:
             raise Invalid(f"'{s}' is not a valid hostname or IP")
+    return cn, ", ".join(san), sans[0]
+
+
+def validate_cert(p):
+    """Appliance certificate request -> (payload for the firewall, human summary)."""
+    mode = p.get("mode")
+    if mode not in ("generate", "csr"):
+        raise Invalid("mode must be generate or csr")
+    caref = (p.get("caref") or "").strip()
+    if not REFID_RE.match(caref):
+        raise Invalid("pick a CA")
+    cn, san, first = cert_names(p.get("cn"), p.get("san"), mode == "generate")
     days = str(p.get("days") or "397").strip()
     if not days.isdigit() or not 1 <= int(days) <= 3650:
         raise Invalid("lifetime must be 1 to 3650 days")
     use = p.get("use") or "server"
     if use not in CERT_USES:
         raise Invalid("bad certificate use")
-    payload = {"mode": mode, "caref": caref, "days": int(days), "san": ", ".join(san), "eku": CERT_USES[use],
+    payload = {"mode": mode, "caref": caref, "days": int(days), "san": san, "eku": CERT_USES[use],
                "store": bool(p.get("store")), "descr": clean_text(p.get("descr")), "csr": "", "dn": {},
                "keytype": "", "keysize": 0, "pfx_pass": ""}
     if mode == "generate":
@@ -280,7 +286,7 @@ def validate_cert(p):
         if len(csr) > 20000 or not CSR_RE.match(csr):
             raise Invalid("paste the whole CSR, from -----BEGIN CERTIFICATE REQUEST----- to the END line")
         payload["csr"] = csr + "\n"
-        name = sans[0]
+        name = first
     payload["descr"] = payload["descr"] or f"{name} (pfleet)"
     return payload, f"certificate {name} ({'signed CSR' if mode == 'csr' else 'new key'}, {days} days)"
 
@@ -1340,9 +1346,9 @@ class Fleet:
                       (time.time(), kind, summary, json.dumps(payload), json.dumps(results)))
         return {"summary": summary, "dry": dry, "results": results}
 
-    def sign_cert(self, p):
-        """Issue an appliance certificate from a firewall's internal CA. Keys are returned, never stored here."""
-        payload, summary = validate_cert(p)
+    def sign_cert(self, p, prepared=None):
+        """Issue a certificate from a firewall's internal CA. Keys are returned, never stored here."""
+        payload, summary = prepared or validate_cert(p)
         fw = self.get(int(p.get("fw_id") or 0))
         r = {"fw": fw["name"], "fw_id": fw["id"], "kind": "cert"}
         with self.push_lock:
@@ -1653,6 +1659,126 @@ class LogHub:
             time.sleep(random.expovariate(6))
 
 
+# ============================================================ web TLS cert ==
+
+CERT_PEM_RE = re.compile(r"-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----")
+
+
+class WebTLS:
+    """pfleet's own HTTPS certificate. Its key is made on this server and never leaves it:
+    a CSR is generated here, signed by a firewall's CA or any other CA, then installed live."""
+
+    def __init__(self, data_dir, cert, key, demo):
+        self.cert = os.path.abspath(cert) if cert else os.path.join(data_dir, "tls.crt")
+        self.key = os.path.abspath(key) if key else os.path.join(data_dir, "tls.key")
+        self.pkey = os.path.join(data_dir, "tls-pending.key")
+        self.pcsr = os.path.join(data_dir, "tls-pending.csr")
+        self.data_dir, self.demo, self.ctx = data_dir, demo, None
+        self.lock = threading.Lock()
+
+    def context(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(self.cert, self.key)
+        self.ctx = ctx
+        return ctx
+
+    @staticmethod
+    def describe(path):
+        try:
+            d = ssl._ssl._test_decode_cert(path)  # stdlib has no public PEM parser
+        except Exception:  # noqa: BLE001
+            return None
+        name = lambda seq: ", ".join(f"{k}={v}" for rdn in seq for k, v in rdn)  # noqa: E731
+        return {"subject": name(d.get("subject", ())), "issuer": name(d.get("issuer", ())),
+                "san": [f"{t}:{v}" for t, v in d.get("subjectAltName", ())],
+                "expires": ssl.cert_time_to_seconds(d["notAfter"]) if d.get("notAfter") else None,
+                "self_signed": d.get("subject") == d.get("issuer")}
+
+    def info(self):
+        pending = None
+        if os.path.exists(self.pcsr):
+            with open(self.pcsr) as f:
+                pending = {"csr": f.read(), "ts": os.path.getmtime(self.pcsr)}
+        return {"active": self.ctx is not None, "cert_path": self.cert, "key_path": self.key,
+                "current": self.describe(self.cert) if os.path.exists(self.cert) else None,
+                "pending": pending, "openssl": bool(shutil.which("openssl"))}
+
+    def new_csr(self, cn, san, keytype):
+        """cn and san come from cert_names(), so they are safe to put in an openssl config."""
+        if not shutil.which("openssl"):
+            raise Invalid("the openssl command isn't installed on this server")
+        if keytype not in KEY_TYPES:
+            raise Invalid("bad key type")
+        kind, size = KEY_TYPES[keytype]
+        with self.lock, tempfile.TemporaryDirectory(dir=self.data_dir) as td:
+            cnf, key, csr = (os.path.join(td, n) for n in ("req.cnf", "new.key", "new.csr"))
+            with open(cnf, "w") as f:
+                f.write(f"[ req ]\ndistinguished_name = dn\nprompt = no\nreq_extensions = ext\n"
+                        f"[ dn ]\nCN = {cn}\n[ ext ]\nsubjectAltName = {san}\n")
+            newkey = f"rsa:{size}"
+            if kind == "ec":
+                params = os.path.join(td, "ec.pem")
+                subprocess.run(["openssl", "ecparam", "-name", size, "-out", params], check=True, capture_output=True)
+                newkey = "ec:" + params
+            p = subprocess.run(["openssl", "req", "-new", "-newkey", newkey, "-nodes", "-keyout", key,
+                                "-out", csr, "-config", cnf], capture_output=True, timeout=120)
+            if p.returncode:
+                raise RuntimeError("openssl: " + (p.stderr.decode("utf-8", "replace").strip().splitlines() or ["failed"])[-1])
+            os.replace(key, self.pkey)
+            os.replace(csr, self.pcsr)
+            with open(self.pcsr) as f:
+                return f.read()
+
+    def install(self, pem):
+        """Install a signed cert (plus any chain, in any order) for the pending key, and load it live."""
+        if self.demo:
+            raise Invalid("demo mode doesn't install certificates")
+        blocks = CERT_PEM_RE.findall(pem or "")
+        if not blocks or len(pem) > 200_000:
+            raise Invalid("paste the signed certificate in PEM form (-----BEGIN CERTIFICATE-----), chain optional")
+        with self.lock:
+            if not os.path.exists(self.pkey):
+                raise Invalid("no pending key - generate a CSR first")
+            tmp_crt, tmp_key = self.cert + ".new", self.key + ".new"
+            try:
+                shutil.copyfile(self.pkey, tmp_key)
+                os.chmod(tmp_key, 0o600)
+                leaf = None
+                for b in blocks:  # the leaf is the block that matches our key
+                    with open(tmp_crt, "w") as f:
+                        f.write(b + "\n")
+                    try:
+                        ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(tmp_crt, tmp_key)
+                        leaf = b
+                        break
+                    except ssl.SSLError:
+                        continue
+                if leaf is None:
+                    raise Invalid("none of those certificates matches the pending key - was it signed from this CSR?")
+                with open(tmp_crt, "w") as f:
+                    f.write("\n".join([leaf] + [b for b in blocks if b != leaf]) + "\n")
+                ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(tmp_crt, tmp_key)
+                for path in (self.cert, self.key):
+                    if os.path.exists(path):
+                        shutil.copy2(path, path + ".bak")
+                        os.chmod(path + ".bak", 0o600)
+                os.replace(tmp_key, self.key)
+                os.replace(tmp_crt, self.cert)
+            except OSError as e:
+                raise Invalid(f"couldn't write the certificate files: {e}")
+            finally:
+                for t in (tmp_crt, tmp_key):
+                    if os.path.exists(t):
+                        os.remove(t)
+            for t in (self.pkey, self.pcsr):
+                os.remove(t)
+            if self.ctx:
+                self.ctx.load_cert_chain(self.cert, self.key)  # new connections get the new cert
+        return {"ok": True, "live": self.ctx is not None, "cert_path": self.cert, "key_path": self.key,
+                "current": self.describe(self.cert)}
+
+
 # =================================================================== auth ==
 
 class Auth:
@@ -1716,7 +1842,7 @@ p{color:#f0544f;margin:0 0 10px}</style></head><body><form method="post" action=
 <input type="password" name="password" placeholder="Password" autofocus required><button>Sign in</button></form></body></html>"""
 
 
-def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier, store):
+def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier, store, tls):
     page = load_page("pfleet_ui.html")
 
     class H(BaseHTTPRequestHandler):
@@ -1847,6 +1973,8 @@ def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier
                     return self.send(200, rows)
                 if u.path == "/api/logs":
                     return self.send(200, hub.snapshot(qs.get("fw")))
+                if u.path == "/api/tls":
+                    return self.send(200, tls.info())
                 if u.path == "/api/pubkey":
                     return self.send(200, {"pubkey": ssh.pubkey()})
                 return self.send(404, {"error": "not found"})
@@ -1923,6 +2051,23 @@ def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier
                     return self.send(200, {"ok": True})
                 if u.path == "/api/cert/sign":
                     return self.send(200, fleet.sign_cert(p))
+                if u.path == "/api/tls/csr":
+                    cn, san, _ = cert_names(p.get("cn"), p.get("san"))
+                    return self.send(200, {"csr": tls.new_csr(cn, san, p.get("keytype") or "rsa2048")})
+                if u.path == "/api/tls/install":
+                    return self.send(200, tls.install(p.get("cert") or ""))
+                if u.path == "/api/tls/sign":
+                    payload, _ = validate_cert(dict(p, mode="generate", use="server", pfx_pass="",
+                                                    descr=p.get("descr") or "pfleet web UI"))
+                    cn = payload["dn"]["commonName"]
+                    csr = tls.new_csr(cn, payload["san"], p.get("keytype") or "rsa2048")
+                    payload.update(mode="csr", csr=csr, dn={}, keytype="", keysize=0)
+                    res = fleet.sign_cert(p, (payload, f"pfleet web certificate {cn} ({payload['days']} days)"))
+                    res.pop("key", None)
+                    if demo:
+                        res["note"] = "demo mode - signed with a placeholder, nothing installed"
+                        return self.send(200, res)
+                    return self.send(200, dict(res, install=tls.install(res["cert"] + res["chain"])))
                 if u.path == "/api/settings":
                     settings.set_many(validate_settings(p))
                     return self.send(200, {"ok": True})
@@ -2019,13 +2164,11 @@ def main():
                      args=() if a.demo else ("0.0.0.0", a.syslog_port), daemon=True).start()
 
     secure = bool(a.tls_cert and a.tls_key)
+    tls = WebTLS(a.data, a.tls_cert, a.tls_key, a.demo)
     srv = ThreadingHTTPServer((a.web_host, a.web_port), make_handler(fleet, hub, auth, ssh, secure, a.demo,
-                                                                    settings, alerts, notifier, store))
+                                                                    settings, alerts, notifier, store, tls))
     if secure:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-        ctx.load_cert_chain(a.tls_cert, a.tls_key)
-        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        srv.socket = tls.context().wrap_socket(srv.socket, server_side=True)
     else:
         print("[web] WARNING: no TLS - your password crosses the network in clear text. See README.")
     print(f"[web] http{'s' if secure else ''}://{a.web_host}:{a.web_port}" + ("   (demo password: demo)" if a.demo else ""))

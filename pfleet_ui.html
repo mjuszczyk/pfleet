@@ -104,6 +104,37 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
 
 <!-- ============ CERTIFICATES ============ -->
 <section id="t-certs">
+ <h2>pfleet's web certificate</h2>
+ <div class="card">
+  <div id="tl-cur" class="small"></div>
+  <div class="three">
+   <div><label class="f">Name you browse to pfleet with</label><input id="tl-cn" placeholder="pfleet.acme.lan"></div>
+   <div><label class="f">Other names / IPs (SANs)</label><input id="tl-san" placeholder="pfleet 10.0.0.9"></div>
+   <div><label class="f">Key type</label><select id="tl-key"><option value="rsa2048">RSA 2048</option><option value="rsa3072">RSA 3072</option>
+       <option value="rsa4096">RSA 4096</option><option value="ec256">ECDSA P-256</option><option value="ec384">ECDSA P-384</option></select></div>
+  </div>
+  <div class="small dim" style="margin-top:4px">The key is made on this server and never leaves it.</div>
+  <div class="cols" style="margin-top:6px">
+   <div>
+    <label class="f"><b>Sign with a firewall's CA</b></label>
+    <div class="two">
+     <div><label class="f">Firewall</label><select id="tl-fw"></select></div>
+     <div><label class="f">CA</label><select id="tl-ca"></select></div>
+     <div><label class="f">Lifetime (days)</label><input id="tl-days" value="397"></div>
+    </div>
+    <label class="check small"><input type="checkbox" id="tl-store" checked> Keep a copy (certificate only, no key) in that firewall's Cert Manager, for expiry alerts</label>
+    <div class="btns"><button class="b primary" id="tl-sign">Issue and install</button></div>
+   </div>
+   <div>
+    <label class="f"><b>Or sign with another CA</b> (Active Directory CS, step-ca, …)</label>
+    <div class="small dim">Generate a CSR, have your CA sign it as a web server certificate, then paste the result back.</div>
+    <div class="btns"><button class="b" id="tl-csr">Generate CSR</button></div>
+    <div id="tl-pending"></div>
+   </div>
+  </div>
+  <div id="tl-out"></div>
+ </div>
+
  <div class="cols">
   <div>
    <h2>Issue an appliance certificate</h2>
@@ -376,7 +407,7 @@ let TAB='fleet';
 $$('#nav button').forEach(b=>b.onclick=()=>{TAB=b.dataset.t;$$('#nav button').forEach(x=>x.classList.toggle('on',x===b));
   $$('section').forEach(s=>s.classList.toggle('on',s.id==='t-'+TAB));
   if(TAB==='changes')loadHistory(); if(TAB==='backups'){loadBackups();loadSettings()} if(TAB==='logs'){loadLogs();loadSettings()}
-  if(TAB==='settings'){loadKey();loadSettings()} if(TAB==='alerts')loadAlerts(); if(TAB==='maint')loadMaint(); if(TAB==='certs')certForm();});
+  if(TAB==='settings'){loadKey();loadSettings()} if(TAB==='alerts')loadAlerts(); if(TAB==='maint')loadMaint(); if(TAB==='certs'){certForm();loadTLS()}});
 $('#logout').onclick=async()=>{await api('logout',{}).catch(()=>{});location.reload()};
 
 // ---------- fleet
@@ -669,20 +700,62 @@ $('#pw-save').onclick=async()=>{
 
 // ---------- certificates
 function certForm(){
-  const sel=$('#cf-fw'),keep=sel.value;
-  sel.innerHTML=FLEET.map(f=>`<option value="${f.id}">${esc(f.client?f.client+' / ':'')}${esc(f.name)}</option>`).join('')||'<option value="">No firewalls yet</option>';
-  if(keep&&FLEET.some(f=>String(f.id)===keep))sel.value=keep;
-  certCAs();
+  [['#cf-fw','#cf-ca'],['#tl-fw','#tl-ca']].forEach(([fs,cs])=>{const sel=$(fs),keep=sel.value;
+    sel.innerHTML=FLEET.map(f=>`<option value="${f.id}">${esc(f.client?f.client+' / ':'')}${esc(f.name)}</option>`).join('')||'<option value="">No firewalls yet</option>';
+    if(keep&&FLEET.some(f=>String(f.id)===keep))sel.value=keep;
+    certCAs(fs,cs)});
 }
-function certCAs(){
-  const f=FLEET.find(x=>String(x.id)===$('#cf-fw').value),keep=$('#cf-ca').value;
+function certCAs(fs,cs){
+  const f=FLEET.find(x=>String(x.id)===$(fs).value),keep=$(cs).value;
   const cas=((f&&f.health&&f.health.data&&f.health.data.certs)||[]).filter(c=>c.kind==='ca');
-  $('#cf-ca').innerHTML=cas.map(c=>`<option value="${esc(c.refid)}" ${c.key===false?'disabled':''}>${esc(c.descr)}${c.key===false?' (no key — can\'t sign)':''}</option>`).join('')
+  $(cs).innerHTML=cas.map(c=>`<option value="${esc(c.refid)}" ${c.key===false?'disabled':''}>${esc(c.descr)}${c.key===false?' (no key — can\'t sign)':''}</option>`).join('')
     ||'<option value="">No CA found (create one in System → Cert Manager)</option>';
-  if(keep&&cas.some(c=>c.refid===keep&&c.key!==false))$('#cf-ca').value=keep;
-  else{const first=cas.find(c=>c.key!==false);if(first)$('#cf-ca').value=first.refid}
+  if(keep&&cas.some(c=>c.refid===keep&&c.key!==false))$(cs).value=keep;
+  else{const first=cas.find(c=>c.key!==false);if(first)$(cs).value=first.refid}
 }
-$('#cf-fw').onchange=certCAs;
+$('#cf-fw').onchange=()=>certCAs('#cf-fw','#cf-ca');
+$('#tl-fw').onchange=()=>certCAs('#tl-fw','#tl-ca');
+
+// pfleet's own certificate
+let TLS=null;
+async function loadTLS(){
+  try{TLS=await api('api/tls')}catch(e){return toast(e.message,1)}
+  const c=TLS.current;
+  if(!$('#tl-cn').value)$('#tl-cn').value=location.hostname;
+  const days=c&&c.expires?Math.floor((c.expires-Date.now()/1000)/86400):null;
+  $('#tl-cur').innerHTML=(c?`<div><b>Current:</b> ${esc(c.subject)} · issued by ${esc(c.issuer)}${c.self_signed?' <span class="chip warn">self-signed</span>':''}</div>
+     <div class="dim">${c.san.length?'Names: '+esc(c.san.join(', '))+' · ':''}expires <span class="${days<30?'warnc':''}">${new Date(c.expires*1000).toLocaleDateString()} (${days} days)</span> · ${esc(TLS.cert_path)}</div>`
+     :`<div class="dim">No certificate at ${esc(TLS.cert_path)} yet.</div>`)
+   +(TLS.active?'':`<div class="notice">pfleet is running without HTTPS. After installing a certificate, restart it with
+     <code>--tls-cert ${esc(TLS.cert_path)} --tls-key ${esc(TLS.key_path)}</code></div>`)
+   +(TLS.openssl?'':'<div class="notice">The <code>openssl</code> command isn\'t installed on this server; it is needed to make the key and CSR.</div>');
+  const pd=TLS.pending;
+  $('#tl-pending').innerHTML=pd?`<label class="f">CSR (made ${ago(pd.ts)})</label><textarea readonly id="tl-csrtext" style="min-height:110px">${esc(pd.csr)}</textarea>
+    <div class="btns" style="margin-top:4px"><button class="b" onclick="download('pfleet.csr',$('#tl-csrtext').value,'application/pkcs10')">Download pfleet.csr</button>
+    <button class="b" onclick="navigator.clipboard?.writeText($('#tl-csrtext').value);toast('Copied')">Copy</button></div>
+    <label class="f">Signed certificate from your CA (PEM; add the CA chain too if you have it)</label>
+    <textarea id="tl-signed" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+    <div class="btns"><button class="b primary" id="tl-install">Install certificate</button></div>`:'';
+  if(pd)$('#tl-install').onclick=async()=>{const b=$('#tl-install');b.disabled=true;
+    try{showTLS(await api('api/tls/install',{cert:$('#tl-signed').value}))}catch(e){toast(e.message,1)}b.disabled=false};
+}
+function showTLS(r){
+  const i=r.install||r;
+  $('#tl-out').innerHTML=`<div class="notice" style="background:#12261a;border-color:#2a4f33;color:#9be3a8">
+    ${r.note?esc(r.note):i.live?'Installed and live. Reload this page to connect with the new certificate.':'Installed. Restart pfleet with the TLS flags above to use it.'}
+    ${r.ca?` Signed by <b>${esc(r.ca)}</b> on ${esc(r.fw)}, serial ${esc(r.serial)}.`:''}</div>`;
+  toast('Certificate installed');loadTLS();
+}
+const tlNames=()=>({cn:$('#tl-cn').value,san:$('#tl-san').value,keytype:$('#tl-key').value});
+$('#tl-csr').onclick=async()=>{const b=$('#tl-csr');
+  if(TLS&&TLS.pending&&!confirm('Replace the CSR waiting to be signed? A certificate signed from the old one can no longer be installed.'))return;
+  b.disabled=true;try{await api('api/tls/csr',tlNames());$('#tl-out').innerHTML='';toast('CSR ready');await loadTLS()}catch(e){toast(e.message,1)}b.disabled=false};
+$('#tl-sign').onclick=async()=>{const b=$('#tl-sign');
+  if(TLS&&TLS.pending&&!confirm('This replaces the CSR waiting for another CA. Continue?'))return;
+  b.disabled=true;$('#tl-out').innerHTML='<p class="dim">Making a key, getting it signed and installing…</p>';
+  try{showTLS(await api('api/tls/sign',{...tlNames(),fw_id:+$('#tl-fw').value,caref:$('#tl-ca').value,days:$('#tl-days').value,store:$('#tl-store').checked}));loadFleet().catch(()=>{})}
+  catch(e){$('#tl-out').innerHTML=`<p class="err">${esc(e.message)}</p>`}
+  b.disabled=false};
 $('#cf-mode').onchange=()=>{const g=$('#cf-mode').value==='generate';$('#cf-gen').hidden=!g;$('#cf-csrbox').hidden=g;$('#cf-pfxbox').hidden=!g;
   $('#cf-sanhint').textContent=g?'The common name is added automatically.':'Required: SANs are not copied from the CSR, so list every name and IP here.'};
 function download(name,data,type){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([data],{type}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}

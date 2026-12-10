@@ -5,7 +5,7 @@ One Python program that runs on a Linux server and manages your pfSense firewall
 - **Fleet**: health of every firewall (version, CPU, memory, disk, uptime, gateways), grouped by client.
 - **Alerts**: email and/or webhook (Slack, Mattermost, Discord, ntfy) when a firewall stops answering, a gateway goes down, disk fills up, a certificate is about to expire, a scheduled backup fails, or a config is changed outside pfleet. A second message is sent when the problem clears.
 - **Maintenance**: certificate expiry across the fleet (webGUI, CAs, VPN certs), plus pending pfSense and package updates, checked every 12 hours.
-- **Certificates**: issues certificates for appliances (NAS, printers, switches, iDRAC/iLO…) from a firewall's internal CA. Either pfleet generates the key and CSR, or you paste a CSR the appliance made. Download PEM files, the CA chain, or a password-protected `.pfx`.
+- **Certificates**: gets pfleet's own HTTPS certificate signed by an internal CA (one of your firewalls' CAs, or any other CA through a CSR) and installs it without a restart. Also issues certificates for appliances (NAS, printers, switches, iDRAC/iLO…) from a firewall's internal CA. Either pfleet generates the key and CSR, or you paste a CSR the appliance made. Download PEM files, the CA chain, or a password-protected `.pfx`.
 - **Backups**: pulls `config.xml` every 6 hours and saves a copy only when the config has changed. Shows what changed between copies. Old backups are pruned on a retention policy, and each new backup can be copied off-site, encrypted with [age](https://age-encryption.org).
 - **Changes**: creates, updates and deletes aliases and firewall rules on many firewalls at once. A preview shows what each firewall would do before anything changes. Each firewall is backed up before the change and again after it. Any applied change can be undone from the history.
 - **Logs**: every firewall sends its firewall log here. A live view, plus a searchable history (by firewall, IP, port, action and time) kept for 14 days by default, with CSV export.
@@ -83,6 +83,15 @@ Set an email address and SMTP server, or a webhook URL, or both, then press **Se
 | Backup failed | a scheduled backup fails on a firewall that otherwise answers | yes |
 | Config changed outside pfleet | a backup finds a change pfleet didn't make; shows pfSense's own description of who changed what | one-off notice |
 | Off-site copy failing | the off-site copy fails | yes |
+
+## pfleet's own certificate
+
+On **Certificates → pfleet's web certificate**, enter the name you browse to pfleet with (plus any other names/IPs). The key is made on the pfleet server with `openssl` and never leaves it.
+
+- **Sign with a firewall's CA**: pick a firewall and one of its internal CAs, then **Issue and install**. pfleet sends only the CSR to the firewall, installs the signed certificate with the CA chain, and switches to it live. Reload the page afterwards. Optionally a copy of the certificate (no key) goes into that firewall's Cert Manager, so expiry shows on **Maintenance** and triggers alerts.
+- **Sign with another CA** (Active Directory Certificate Services, step-ca, …): **Generate CSR**, download it, have it signed as a web server certificate, paste the result (with the CA chain if you have it) and **Install certificate**. The pending key waits in `pfleet-data/tls-pending.key` until then.
+
+The certificate is written to the `--tls-cert` / `--tls-key` paths. The previous files are kept as `.bak`. If pfleet is running without TLS, it writes `pfleet-data/tls.crt` and `tls.key`; restart with `--tls-cert pfleet-data/tls.crt --tls-key pfleet-data/tls.key` to turn HTTPS on. Browsers must trust the signing CA.
 
 ## Appliance certificates
 
