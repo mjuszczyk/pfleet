@@ -63,10 +63,15 @@ pre.diff{background:var(--bg);border:1px solid var(--line);border-radius:8px;pad
 .notice{background:#2a2312;border:1px solid #5a4a22;color:#e3c27a;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:13px}
 ol.steps{padding-left:20px;margin:6px 0}ol.steps li{margin:4px 0}
 code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px}
+.alerts{border-color:#5a2a2a;margin-bottom:12px}.alerts .a{display:flex;gap:10px;padding:4px 0;align-items:baseline}
+.badge{display:inline-block;min-width:17px;padding:0 5px;margin-left:5px;border-radius:9px;background:var(--bad);color:#fff;font-size:11px;text-align:center}
+.status{font-size:12px;margin-top:8px}.check{display:flex;gap:7px;align-items:center;margin-top:10px}.check input{width:auto}
+.four{display:grid;grid-template-columns:repeat(4,1fr);gap:0 12px}@media(max-width:700px){.four{grid-template-columns:1fr 1fr}}
 </style></head><body>
 <header><h1>pf<b>leet</b><span class="ver" id="ver"></span></h1>
 <nav id="nav">
- <button data-t="fleet" class="on">Fleet</button><button data-t="changes">Changes</button>
+ <button data-t="fleet" class="on">Fleet</button><button data-t="alerts">Alerts<span class="badge" id="alertcount" hidden></span></button>
+ <button data-t="maint">Maintenance</button><button data-t="changes">Changes</button>
  <button data-t="backups">Backups</button><button data-t="logs">Logs</button><button data-t="settings">Settings</button>
 </nav><div class="right"><span class="demo" id="demotag" hidden>DEMO</span><button class="b" id="logout">Sign out</button></div></header>
 <main>
@@ -74,7 +79,27 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
 <!-- ============ FLEET ============ -->
 <section id="t-fleet" class="on">
  <div class="summary" id="fleetsum"></div>
+ <div class="card alerts" id="fleetalerts" hidden></div>
  <div id="fleet"></div>
+</section>
+
+<!-- ============ ALERTS ============ -->
+<section id="t-alerts">
+ <h2>Active alerts</h2>
+ <div class="card"><table><tbody id="al-active"></tbody></table></div>
+ <h2>Last 14 days</h2>
+ <div class="card scroll"><table><thead><tr><th>When</th><th>Firewall</th><th>What</th><th>Lasted</th></tr></thead><tbody id="al-recent"></tbody></table></div>
+ <div class="small dim" style="margin-top:8px">Email / webhook delivery is set up under Settings → Alerts.</div>
+</section>
+
+<!-- ============ MAINTENANCE ============ -->
+<section id="t-maint">
+ <h2>Certificates</h2>
+ <div class="card scroll"><table><thead><tr><th>Expires</th><th>Firewall</th><th>Certificate</th><th>Type</th><th></th></tr></thead><tbody id="mt-certs"></tbody></table></div>
+ <div class="small dim" style="margin-top:6px">Alerts fire when a certificate is inside the warning window (Settings → Alerts). Mute old certificates you no longer use.</div>
+ <h2>Updates <button class="b" id="mt-check" style="margin-left:8px;text-transform:none;letter-spacing:0">Check all now</button></h2>
+ <div class="card scroll"><table><thead><tr><th>Firewall</th><th>pfSense</th><th>Packages with updates</th><th>Checked</th></tr></thead><tbody id="mt-updates"></tbody></table></div>
+ <div class="small dim" style="margin-top:6px">Checked every 12 hours. pfleet only reports updates — install them from the firewall's GUI.</div>
 </section>
 
 <!-- ============ CHANGES ============ -->
@@ -88,7 +113,8 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
    <h2>2 · Describe the change</h2>
    <div class="card">
     <label class="f">Change type</label>
-    <select id="kind"><option value="alias">Create or update an alias</option><option value="rule">Add a firewall rule</option></select>
+    <select id="kind"><option value="alias">Create or update an alias</option><option value="rule">Add a firewall rule</option>
+     <option value="alias_delete">Delete an alias</option><option value="rule_delete">Delete a firewall rule</option></select>
     <div id="f-alias">
      <div class="two">
       <div><label class="f">Alias name</label><input id="a-name" placeholder="Blocked_Scanners"></div>
@@ -112,6 +138,17 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
      <input id="r-descr" maxlength="52" placeholder="pfleet: block scanners">
      <div class="small dim" style="margin-top:6px">New rules go to the <b>top</b> of that interface's list.</div>
     </div>
+    <div id="f-alias_delete" hidden>
+     <label class="f">Alias name</label><input id="ad-name" placeholder="Blocked_Scanners">
+     <div class="small dim" style="margin-top:6px">Refused on any firewall where a rule, NAT entry or other alias still uses it.</div>
+    </div>
+    <div id="f-rule_delete" hidden>
+     <div class="two">
+      <div><label class="f">Interface</label><input id="rd-if" value="wan" placeholder="wan / lan / opt1"></div>
+      <div><label class="f">Exact rule description</label><input id="rd-descr" maxlength="52" placeholder="pfleet: block scanners"></div>
+     </div>
+     <div class="small dim" style="margin-top:6px">Floating rules are never touched. If two rules share the description, that firewall is skipped.</div>
+    </div>
     <div class="btns" style="margin-top:14px">
      <button class="b primary" id="preview">Preview (dry run)</button>
      <button class="b danger" id="apply" hidden></button>
@@ -121,7 +158,8 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
   </div>
  </div>
  <h2>Change history</h2>
- <div class="card scroll"><table><thead><tr><th>When</th><th>Change</th><th>Result</th></tr></thead><tbody id="history"></tbody></table></div>
+ <div id="undores"></div>
+ <div class="card scroll"><table><thead><tr><th>When</th><th>Change</th><th>Result</th><th></th></tr></thead><tbody id="history"></tbody></table></div>
 </section>
 
 <!-- ============ BACKUPS ============ -->
@@ -131,6 +169,7 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
   <div class="two"><div><label class="f">Firewall</label><select id="bk-fw"></select></div>
   <div style="display:flex;align-items:flex-end;gap:6px"><button class="b" id="bk-now">Back up now</button></div></div>
   <div class="small dim" style="margin-top:8px">A copy is saved only when config.xml has changed. Backups contain password hashes and keys — they're stored readable by root only.</div>
+  <div class="small dim" id="bk-status" style="margin-top:4px"></div>
   <div class="scroll" style="margin-top:10px"><table><thead><tr><th>When</th><th>Why</th><th>Size</th><th></th></tr></thead><tbody id="bk-list"></tbody></table></div>
   <div id="bk-diff"></div>
  </div>
@@ -146,6 +185,20 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
        <h2>Blocks per firewall</h2><div class="card" id="lg-fws"></div></div>
   <div><h2>Live feed <label class="small" style="text-transform:none;letter-spacing:0;font-weight:400"><input type="checkbox" id="lg-only" checked style="width:auto"> blocks only</label></h2>
    <div class="card scroll"><table><thead><tr><th>Time</th><th>Firewall</th><th>Action</th><th>Source</th><th>Destination</th></tr></thead><tbody id="lg-feed"></tbody></table></div></div>
+ </div>
+ <h2>Search history</h2>
+ <div class="card">
+  <div class="four">
+   <div><label class="f">Firewall</label><select id="ls-fw"><option value="">All</option></select></div>
+   <div><label class="f">IP (source or dest; * wildcard)</label><input id="ls-ip" placeholder="203.0.113.*"></div>
+   <div><label class="f">Port</label><input id="ls-port" placeholder="22"></div>
+   <div><label class="f">Action</label><select id="ls-action"><option value="">Any</option><option value="block">Blocked</option><option value="pass">Passed</option></select></div>
+   <div><label class="f">From</label><input id="ls-from" type="datetime-local"></div>
+   <div><label class="f">To</label><input id="ls-to" type="datetime-local"></div>
+  </div>
+  <div class="btns"><button class="b primary" id="ls-go">Search</button><a class="b" id="ls-csv" href="#">Download CSV</a></div>
+  <div class="small dim" id="ls-info" style="margin-top:8px"></div>
+  <div class="scroll" style="margin-top:8px"><table><thead><tr><th>Time</th><th>Firewall</th><th>Action</th><th>If</th><th>Proto</th><th>Source</th><th>Destination</th></tr></thead><tbody id="ls-rows"></tbody></table></div>
  </div>
 </section>
 
@@ -168,6 +221,52 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
    </div>
    <h2>Firewalls</h2>
    <div class="card"><table><tbody id="s-list"></tbody></table></div>
+
+   <h2>Alerts</h2>
+   <div class="card" id="set-alerts">
+    <label class="f">Send alerts to (email, comma separated)</label><input data-k="alert_email" placeholder="noc@example.com">
+    <div class="two">
+     <div><label class="f">SMTP server</label><input data-k="smtp_host" placeholder="smtp.office365.com"></div>
+     <div class="two"><div><label class="f">Port</label><input data-k="smtp_port"></div>
+      <div><label class="f">Security</label><select data-k="smtp_security"><option>starttls</option><option>ssl</option><option>none</option></select></div></div>
+     <div><label class="f">SMTP user</label><input data-k="smtp_user" autocomplete="off"></div>
+     <div><label class="f">SMTP password <span id="pass-state" class="dim"></span></label><input data-k="smtp_pass" type="password" autocomplete="new-password" placeholder="leave blank to keep"></div>
+     <div><label class="f">From address</label><input data-k="smtp_from" placeholder="pfleet@example.com"></div>
+    </div>
+    <div class="two">
+     <div><label class="f">Webhook URL (Slack, Mattermost, Discord, ntfy…)</label><input data-k="webhook_url" placeholder="https://"></div>
+     <div><label class="f">Webhook format</label><select data-k="webhook_format"><option value="json">JSON {"text": …}</option><option value="plain">Plain text (ntfy)</option></select></div>
+    </div>
+    <div class="three">
+     <div><label class="f">Down / gateway alert after (min)</label><input data-k="alert_after_min"></div>
+     <div><label class="f">Disk alert at (%)</label><input data-k="disk_pct"></div>
+     <div><label class="f">Cert warning (days)</label><input data-k="cert_days"></div>
+    </div>
+    <label class="check small"><input type="checkbox" data-k="alert_drift"> Alert when a config changes outside pfleet</label>
+    <div class="btns"><button class="b primary" data-save="set-alerts">Save</button><button class="b" id="al-test">Send test alert</button></div>
+    <div class="status" id="al-status"></div>
+   </div>
+
+   <h2>Backup retention &amp; off-site copy</h2>
+   <div class="card" id="set-backups">
+    <div class="two">
+     <div><label class="f">Keep every backup for (days)</label><input data-k="keep_all_days"></div>
+     <div><label class="f">Then keep monthly copies for (months)</label><input data-k="keep_monthly"></div>
+    </div>
+    <label class="f">Off-site target: a mounted folder (/mnt/nas/pfleet) or user@host:/path over SSH</label><input data-k="offsite_target" placeholder="optional">
+    <label class="f">Encrypt off-site copies to this age recipient (age1…)</label><input data-k="offsite_age" placeholder="recommended">
+    <div class="small dim" style="margin-top:6px">For an SSH target, add pfleet's key (right) to that account's authorized_keys. Keep the age <i>private</i> key off this server — it's what you'd use to decrypt a copy.</div>
+    <div class="btns"><button class="b primary" data-save="set-backups">Save</button><button class="b" id="os-test">Test off-site copy</button><button class="b" id="pr-now">Prune now</button></div>
+    <div class="status" id="os-status"></div>
+   </div>
+
+   <h2>Log history</h2>
+   <div class="card" id="set-logs">
+    <div class="two"><div><label class="f">Keep firewall logs for (days, 0 = don't store)</label><input data-k="log_days"></div></div>
+    <label class="check small"><input type="checkbox" data-k="log_pass"> Store passed traffic too (much more disk; blocks are always stored)</label>
+    <div class="btns"><button class="b primary" data-save="set-logs">Save</button></div>
+    <div class="status dim" id="lg-status"></div>
+   </div>
   </div>
   <div>
    <h2>Connect a firewall</h2>
@@ -214,7 +313,8 @@ function when(ts){return new Date(ts*1000).toLocaleString([], {month:'short',day
 let TAB='fleet';
 $$('#nav button').forEach(b=>b.onclick=()=>{TAB=b.dataset.t;$$('#nav button').forEach(x=>x.classList.toggle('on',x===b));
   $$('section').forEach(s=>s.classList.toggle('on',s.id==='t-'+TAB));
-  if(TAB==='changes')loadHistory(); if(TAB==='backups')loadBackups(); if(TAB==='logs')loadLogs(); if(TAB==='settings')loadKey();});
+  if(TAB==='changes')loadHistory(); if(TAB==='backups'){loadBackups();loadSettings()} if(TAB==='logs'){loadLogs();loadSettings()}
+  if(TAB==='settings'){loadKey();loadSettings()} if(TAB==='alerts')loadAlerts(); if(TAB==='maint')loadMaint();});
 $('#logout').onclick=async()=>{await api('logout',{}).catch(()=>{});location.reload()};
 
 // ---------- fleet
@@ -230,7 +330,14 @@ function status(f){
 }
 async function loadFleet(){
   const d=await api('api/fleet'); FLEET=d.firewalls; POLL=d.poll; $('#demotag').hidden=!d.demo; $('#ver').textContent=d.version?'v'+d.version:'';
-  renderFleet(); renderTargets(); fillSelects(); renderSettingsList();
+  renderFleet(); renderTargets(); fillSelects(); renderSettingsList(); renderFleetAlerts(d.alerts||[]);
+}
+const fwName=a=>a.fw_id===0?'pfleet server':esc((a.client?a.client+' / ':'')+(a.name||'removed firewall'));
+function renderFleetAlerts(al){
+  const c=$('#alertcount');c.hidden=!al.length;c.textContent=al.length;
+  const box=$('#fleetalerts');box.hidden=!al.length;
+  box.innerHTML=al.slice(0,8).map(a=>`<div class="a"><span class="err">●</span><b>${fwName(a)}</b><span>${esc(a.msg)}</span><span class="small dim">since ${ago(a.opened)}</span></div>`).join('')
+    +(al.length>8?`<div class="small dim">and ${al.length-8} more — see Alerts</div>`:'');
 }
 function groupBy(list){const g={};list.forEach(f=>(g[f.client||'No client']=g[f.client||'No client']||[]).push(f));return g}
 function renderFleet(){
@@ -250,12 +357,17 @@ function card(f){
    <div class="dim mono" style="margin-top:3px">${esc(f.host)}</div>
    <div class="metrics"><div><label>CPU</label>${cpu}</div><div><label>Memory</label>${d.mem_pct??'–'}%</div>
    <div><label>Disk</label>${d.disk_pct??'–'}%</div><div><label>Uptime</label>${dur(d.uptime)}</div></div>
-   <div class="chips">${gws}</div>
+   <div class="chips">${gws}${certChip(d)}</div>
    <div class="small ${s==='red'?'err':s==='amber'?'warnc':'dim'}">${esc(txt)}</div>
    <div class="small dim">checked ${ago(f.health&&f.health.ts)} · backup ${ago(f.last_backup)}</div>
    <div class="btns"><button class="b" onclick="pollNow(${f.id},this)">Check now</button>
    <button class="b" onclick="backupNow(${f.id},this)">Back up</button>
    <a class="b" href="https://${esc(f.host)}/" target="_blank" rel="noopener">Open GUI ↗</a></div></div>`;
+}
+function certChip(d){
+  const now=Date.now()/1000,soon=(d.certs||[]).filter(c=>c.expires).map(c=>(c.expires-now)/86400).sort((a,b)=>a-b)[0];
+  if(soon===undefined||soon>60)return'';
+  return `<span class="chip ${soon<14?'bad':'warn'}" title="soonest certificate expiry">cert ${soon<0?'expired':Math.floor(soon)+'d'}</span>`;
 }
 async function pollNow(id,btn){btn.disabled=true;try{const r=await api('api/poll',{id});toast(r.ok?'Checked':'Unreachable',!r.ok)}catch(e){toast(e.message,1)}await loadFleet()}
 async function backupNow(id,btn){btn.disabled=true;try{const r=await api('api/backup',{id});toast(r.ok?(r.saved?'Saved '+r.saved:'No changes since last backup'):r.error,!r.ok)}catch(e){toast(e.message,1)}await loadFleet()}
@@ -270,10 +382,14 @@ function renderTargets(){
   $$('#targets .tg').forEach(t=>t.onchange=invalidate);
 }
 const selected=()=>$$('#targets .tg').filter(t=>t.checked).map(t=>t.value);
-$('#kind').onchange=()=>{$('#f-alias').hidden=$('#kind').value!=='alias';$('#f-rule').hidden=$('#kind').value!=='rule';invalidate()};
+const KINDS=['alias','rule','alias_delete','rule_delete'];
+$('#kind').onchange=()=>{KINDS.forEach(k=>$('#f-'+k).hidden=$('#kind').value!==k);invalidate()};
 $$('#t-changes input, #t-changes select, #t-changes textarea').forEach(e=>e.addEventListener('input',()=>{if(!e.classList.contains('tg')&&!e.dataset.client)invalidate()}));
 function params(){
-  if($('#kind').value==='alias') return {name:$('#a-name').value,type:$('#a-type').value,entries:$('#a-entries').value,descr:$('#a-descr').value};
+  const k=$('#kind').value;
+  if(k==='alias_delete') return {name:$('#ad-name').value};
+  if(k==='rule_delete') return {interface:$('#rd-if').value,descr:$('#rd-descr').value};
+  if(k==='alias') return {name:$('#a-name').value,type:$('#a-type').value,entries:$('#a-entries').value,descr:$('#a-descr').value};
   return {interface:$('#r-if').value,action:$('#r-action').value,ipproto:$('#r-ipproto').value,proto:$('#r-proto').value,
           src:$('#r-src').value,dst:$('#r-dst').value,dport:$('#r-dport').value,descr:$('#r-descr').value};
 }
@@ -297,7 +413,7 @@ $('#apply').onclick=async()=>{
 };
 function resultText(x){
   if(!x.ok) return `<span class="err">✗ ${esc(x.error)}</span>`;
-  let t={create:'<span class="okc">+ create</span>',update:'<span class="warnc">~ update</span>',none:'<span class="dim">= no change</span>'}[x.action]||esc(x.action);
+  let t={create:'<span class="okc">+ create</span>',update:'<span class="warnc">~ update</span>',delete:'<span class="err">− delete</span>',none:'<span class="dim">= no change</span>'}[x.action]||esc(x.action);
   if(x.applied) t+=' <span class="okc">applied</span>';
   if(x.before&&x.after&&x.action==='update'){const b=new Set(x.before.entries),a=new Set(x.after.entries);
     const add=[...a].filter(e=>!b.has(e)),rem=[...b].filter(e=>!a.has(e));
@@ -306,17 +422,65 @@ function resultText(x){
   if(x.backup) t+=`<div class="small dim">backup: ${esc(x.backup)}</div>`;
   return t;
 }
-function showResults(res){
-  $('#pushres').innerHTML=`<p class="small"><b>${res.dry?'Preview':'Applied'}:</b> ${esc(res.summary)}</p>
-   <table>${res.results.map(x=>`<tr><td>${esc(x.fw)}</td><td>${resultText(x)}</td></tr>`).join('')}</table>`;
+function resultsHtml(res){
+  return `<p class="small"><b>${res.dry?'Preview':'Applied'}:</b> ${esc(res.summary)}</p>
+   <table>${res.results.map(x=>`<tr><td>${esc(x.fw)}</td><td>${resultText(x)}</td></tr>`).join('')}</table>`
+   +((res.skipped||[]).length?`<div class="small dim">Skipped: ${res.skipped.map(esc).join('; ')}</div>`:'');
 }
+function showResults(res){$('#pushres').innerHTML=resultsHtml(res)}
 async function loadHistory(){
   try{const rows=await api('api/changes');
-   $('#history').innerHTML=rows.map(r=>{const ok=r.results.filter(x=>x.ok).length;
-    return `<tr><td class="small dim" style="white-space:nowrap">${when(r.ts)}</td><td>${esc(r.summary)}</td>
-    <td class="small">${r.results.map(x=>`<div>${esc(x.fw)}: ${x.ok?`<span class="okc">${esc(x.action)}</span>`:`<span class="err">${esc(x.error)}</span>`}</div>`).join('')}</td></tr>`}).join('')
-    ||'<tr><td colspan="3" class="dim">No changes applied yet.</td></tr>';}catch(e){}
+   $('#history').innerHTML=rows.map(r=>{const canUndo=r.kind!=='undo'&&!r.undone&&r.results.some(x=>x.ok&&x.applied);
+    return `<tr><td class="small dim" style="white-space:nowrap">${when(r.ts)}</td><td>${esc(r.summary)}${r.undone?` <span class="chip">undone ${when(r.undone)}</span>`:''}</td>
+    <td class="small">${r.results.map(x=>`<div>${esc(x.fw)}: ${x.ok?`<span class="okc">${esc(x.action)}</span>`:`<span class="err">${esc(x.error)}</span>`}</div>`).join('')}</td>
+    <td>${canUndo?`<button class="b" onclick="undoPreview(${r.id})">Undo…</button>`:''}</td></tr>`}).join('')
+    ||'<tr><td colspan="4" class="dim">No changes applied yet.</td></tr>';}catch(e){}
 }
+
+async function undoPreview(id){
+  $('#undores').innerHTML='<div class="card"><p class="dim">Checking what undo would do…</p></div>';
+  try{const res=await api('api/undo',{id,dry:true});
+    const n=res.results.filter(x=>x.ok&&x.action!=='none').length;
+    $('#undores').innerHTML=`<div class="card" style="margin-bottom:12px">${resultsHtml(res)}<div class="btns">
+      ${n?`<button class="b danger" onclick="undoApply(${id},this)">Undo on ${n} firewall${n>1?'s':''}</button>`:''}
+      <button class="b" onclick="$('#undores').innerHTML=''">Close</button></div></div>`;
+  }catch(e){$('#undores').innerHTML=`<div class="card" style="margin-bottom:12px"><p class="err">${esc(e.message)}</p><button class="b" onclick="$('#undores').innerHTML=''">Close</button></div>`}
+}
+async function undoApply(id,btn){
+  btn.disabled=true;
+  try{const res=await api('api/undo',{id,dry:false});$('#undores').innerHTML=`<div class="card" style="margin-bottom:12px">${resultsHtml(res)}
+    <div class="btns"><button class="b" onclick="$('#undores').innerHTML=''">Close</button></div></div>`;toast('Undo done');loadHistory();loadFleet()}
+  catch(e){toast(e.message,1);btn.disabled=false}
+}
+
+// ---------- alerts
+async function loadAlerts(){
+  const d=await api('api/alerts');
+  $('#al-active').innerHTML=d.active.map(a=>`<tr><td><span class="err">●</span> <b>${fwName(a)}</b></td><td>${esc(a.msg)}</td><td class="small dim" style="white-space:nowrap">since ${when(a.opened)}</td></tr>`).join('')
+    ||'<tr><td class="okc">Nothing wrong right now.</td></tr>';
+  $('#al-recent').innerHTML=d.recent.map(a=>`<tr><td class="small dim" style="white-space:nowrap">${when(a.opened)}</td><td>${fwName(a)}</td><td>${esc(a.msg)}</td>
+    <td class="small dim">${a.resolved>a.opened?dur(a.resolved-a.opened):'notice'}</td></tr>`).join('')||'<tr><td colspan="4" class="dim">No alerts.</td></tr>';
+}
+
+// ---------- maintenance
+async function loadMaint(){
+  const d=await api('api/maint');
+  $('#mt-certs').innerHTML=d.certs.map(c=>{const cls=c.muted?'dim':c.days<0?'err':c.days<d.cert_days?'warnc':'';
+    return `<tr class="${c.muted?'dim':''}"><td class="${cls}" style="white-space:nowrap">${c.days==null?'?':c.days<0?'expired '+Math.ceil(-c.days)+'d ago':Math.floor(c.days)+' days'}
+      <div class="small dim">${c.expires?new Date(c.expires*1000).toLocaleDateString():''}</div></td>
+     <td>${esc(c.client?c.client+' / ':'')}${esc(c.fw)}</td><td>${esc(c.descr)}${c.gui?' <span class="chip">webGUI</span>':''}</td><td class="dim">${c.kind==='ca'?'CA':'cert'}</td>
+     <td><button class="b" data-fw="${c.fw_id}" data-ref="${esc(c.refid)}" data-mute="${c.muted?'':'1'}" onclick="muteCert(this)">${c.muted?'Unmute':'Mute'}</button></td></tr>`}).join('')
+    ||'<tr><td colspan="5" class="dim">No certificate data yet (shows after the next health check).</td></tr>';
+  $('#mt-check').disabled=d.checking;$('#mt-check').textContent=d.checking?'Checking…':'Check all now';
+  $('#mt-updates').innerHTML=d.updates.map(u=>{const x=u.data||{},sys=x.system;
+    const sv=sys?(sys.update?`<span class="warnc">${esc(sys.installed)} → ${esc(sys.available)}</span>`:`<span class="okc">${esc(sys.installed||u.version||'')} up to date</span>`):`<span class="dim">${esc(u.version||'unknown')}</span>`;
+    const pk=(x.packages||[]).map(p=>`<div class="small">${esc(p.name)} ${p.installed?`<span class="dim">${esc(p.installed)} → ${esc(p.available)}</span>`:''}</div>`).join('')||(u.data?'<span class="dim small">none</span>':'');
+    return `<tr><td>${esc(u.client?u.client+' / ':'')}${esc(u.fw)}</td><td>${sv}</td><td>${pk}</td>
+      <td class="small dim">${u.ts?ago(u.ts):'not yet'}${u.error?`<div class="err">${esc(u.error)}</div>`:''}</td></tr>`}).join('')
+    ||'<tr><td colspan="4" class="dim">No firewalls yet.</td></tr>';
+}
+async function muteCert(b){try{await api('api/certs/mute',{fw_id:+b.dataset.fw,refid:b.dataset.ref,mute:!!b.dataset.mute});loadMaint()}catch(e){toast(e.message,1)}}
+$('#mt-check').onclick=async()=>{try{await api('api/updates/check',{});toast('Checking — takes a minute or two');loadMaint();setTimeout(loadMaint,60000)}catch(e){toast(e.message,1)}};
 
 // ---------- backups
 function fillSelects(){
@@ -327,6 +491,9 @@ $('#bk-now').onclick=async()=>{const id=+$('#bk-fw').value;if(!id)return;$('#bk-
   try{const r=await api('api/backup',{id});toast(r.ok?(r.saved?'Saved':'No changes since last backup'):r.error,!r.ok)}catch(e){toast(e.message,1)}
   $('#bk-now').disabled=false;loadBackups()};
 async function loadBackups(){
+  if(SET){const st=SET.status,s=SET.settings;
+    $('#bk-status').innerHTML=`Keeping every backup for ${esc(s.keep_all_days)} days, then monthly for ${esc(s.keep_monthly)} months. `
+      +(s.offsite_target?`Off-site: ${esc(s.offsite_target)}${s.offsite_age?' (encrypted)':' <span class="warnc">(not encrypted)</span>'}${st.offsite.ts?` — last copy ${ago(st.offsite.ts)} ${st.offsite.ok?'<span class="okc">ok</span>':`<span class="err">failed: ${esc(st.offsite.error)}</span>`}`:''}`:'No off-site copy set up (Settings).')}
   const id=$('#bk-fw').value;if(!id){$('#bk-list').innerHTML='<tr><td class="dim">No firewalls yet.</td></tr>';return}
   const rows=await api('api/backups?fw='+id);
   $('#bk-list').innerHTML=rows.map(b=>`<tr><td>${when(b.ts)}</td><td class="dim">${esc(b.reason)}</td><td class="dim">${(b.size/1024).toFixed(0)} KB</td>
@@ -350,6 +517,8 @@ $('#lg-fw').onchange=loadLogs;$('#lg-only').onchange=loadLogs;
 async function loadLogs(){
   const sel=$('#lg-fw');const s=await api('api/logs?fw='+encodeURIComponent(sel.value));
   const v=sel.value;sel.innerHTML='<option value="">All firewalls</option>'+s.sources.map(n=>`<option>${esc(n)}</option>`).join('');sel.value=v;
+  const ls=$('#ls-fw'),lv=ls.value,names=[...new Set([...FLEET.map(f=>f.name),...s.sources])];
+  ls.innerHTML='<option value="">All</option>'+names.map(n=>`<option>${esc(n)}</option>`).join('');ls.value=lv;
   $('#lg-sum').innerHTML=[['Blocked',s.totals.block+s.totals.reject,'err'],['Passed',s.totals.pass,'okc'],['Events/sec',s.eps,''],['Unique blocked IPs',s.unique_src,'']]
     .map(([l,v,c])=>`<div class="card"><div class="small dim">${l}</div><div class="v ${c}">${typeof v==='number'&&l!=='Events/sec'?fmt(v):v}</div></div>`).join('');
   bars('#lg-src',s.top_src,k=>`<span class="mono">${esc(k)}</span>`);
@@ -362,7 +531,49 @@ async function loadLogs(){
    ||'<tr><td colspan="5" class="dim">No log events yet — set up Remote Logging on the firewalls (see Settings).</td></tr>';
 }
 
+function searchQuery(){
+  const q=new URLSearchParams(),t=id=>$(id).value?new Date($(id).value).getTime()/1000:'';
+  [['fw','#ls-fw'],['ip','#ls-ip'],['port','#ls-port'],['action','#ls-action']].forEach(([k,id])=>{if($(id).value.trim())q.set(k,$(id).value.trim())});
+  if(t('#ls-from'))q.set('since',t('#ls-from'));if(t('#ls-to'))q.set('until',t('#ls-to'));return q;
+}
+$('#ls-go').onclick=async()=>{
+  const btn=$('#ls-go');btn.disabled=true;
+  try{const d=await api('api/logs/search?'+searchQuery());
+    $('#ls-info').textContent=d.rows.length?`${d.rows.length}${d.limited?'+ (newest 500 shown — narrow the search or download CSV for up to 5000)':''} events`:'No matching events.';
+    $('#ls-rows').innerHTML=d.rows.map(e=>`<tr><td class="small dim" style="white-space:nowrap">${new Date(e.ts*1000).toLocaleString()}</td><td class="small">${esc(e.fw)}</td>
+     <td class="${e.action==='pass'?'okc':'err'}">${esc(e.action)}</td><td class="small">${esc(e.iface)}</td><td class="small">${esc(e.proto)}</td>
+     <td class="mono">${esc(e.src)}${e.sport?':'+esc(e.sport):''}</td><td class="mono">${esc(e.dst)}${e.dport?':'+esc(e.dport):''}</td></tr>`).join('');
+  }catch(e){$('#ls-info').innerHTML=`<span class="err">${esc(e.message)}</span>`}
+  btn.disabled=false;
+};
+$('#ls-csv').onclick=e=>{e.preventDefault();const q=searchQuery();q.set('format','csv');location.href='api/logs/search?'+q};
+
 // ---------- settings
+let SET=null;
+async function loadSettings(){
+  try{SET=await api('api/settings')}catch(e){return}
+  const s=SET.settings,st=SET.status;
+  $$('[data-k]').forEach(el=>{const v=s[el.dataset.k];if(el.type==='checkbox')el.checked=v==='1';else if(el.type!=='password'&&document.activeElement!==el)el.value=v??''});
+  $('#pass-state').textContent=s.smtp_pass_set?'(saved)':'';
+  $('#al-status').innerHTML=st.alert_last_error?`<span class="err">Last delivery failed: ${esc(st.alert_last_error)}</span>`:st.alert_last_ok?`<span class="okc">Last alert delivered ${ago(st.alert_last_ok)}</span>`:'';
+  const os=st.offsite;
+  $('#os-status').innerHTML=[!st.age_installed&&s.offsite_age?'<span class="err">age is not installed on this server — copies will fail.</span>':'',
+    s.offsite_target&&!s.offsite_age?'<span class="warnc">Off-site copies are not encrypted.</span>':'',
+    os.ts?(os.ok?`<span class="okc">Last off-site copy ${ago(os.ts)}</span>`:`<span class="err">Last off-site copy failed ${ago(os.ts)}: ${esc(os.error)}</span>`):'',
+    st.prune.ts?`<span class="dim">Last prune ${ago(st.prune.ts)}, removed ${st.prune.removed}</span>`:''].filter(Boolean).join('<br>');
+  const l=st.logs;
+  $('#lg-status').textContent=`Stored: ${(l.bytes/1048576).toFixed(1)} MB${l.oldest?', oldest '+when(l.oldest):''}${l.dropped?`, ${fmt(l.dropped)} events dropped (writer couldn't keep up)`:''}`;
+  if(TAB==='backups')loadBackups();
+}
+$$('[data-save]').forEach(b=>b.onclick=async()=>{
+  const body={};$$('#'+b.dataset.save+' [data-k]').forEach(el=>body[el.dataset.k]=el.type==='checkbox'?(el.checked?'1':'0'):el.value);
+  b.disabled=true;try{await api('api/settings',body);toast('Saved');$$('#'+b.dataset.save+' input[type=password]').forEach(i=>i.value='');await loadSettings()}catch(e){toast(e.message,1)}b.disabled=false;
+});
+$('#al-test').onclick=async()=>{const b=$('#al-test');b.disabled=true;
+  try{const r=await api('api/alerts/test',{});toast(r.ok?'Test alert sent':r.error,!r.ok)}catch(e){toast(e.message,1)}b.disabled=false;loadSettings()};
+$('#os-test').onclick=async()=>{const b=$('#os-test');b.disabled=true;
+  try{const r=await api('api/offsite/test',{});toast(r.ok?'Off-site copy works':r.error,!r.ok)}catch(e){toast(e.message,1)}b.disabled=false;loadSettings()};
+$('#pr-now').onclick=async()=>{try{const r=await api('api/prune',{});toast(`Removed ${r.removed} old backup${r.removed===1?'':'s'}`);loadSettings()}catch(e){toast(e.message,1)}};
 async function loadKey(){try{$('#pubkey').value=(await api('api/pubkey')).pubkey}catch(e){}}
 $('#copykey').onclick=()=>{$('#pubkey').select();navigator.clipboard?.writeText($('#pubkey').value);toast('Copied')};
 function renderSettingsList(){
@@ -386,5 +597,5 @@ async function delFw(id,btn){
 
 // ---------- refresh loop
 loadFleet().catch(e=>toast(e.message,1));
-setInterval(()=>{if(TAB==='fleet')loadFleet().catch(()=>{});if(TAB==='logs')loadLogs().catch(()=>{})},5000);
+setInterval(()=>{if(TAB==='fleet'||TAB==='alerts')loadFleet().catch(()=>{});if(TAB==='alerts')loadAlerts().catch(()=>{});if(TAB==='logs')loadLogs().catch(()=>{})},5000);
 </script></body></html>

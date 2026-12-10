@@ -3,11 +3,13 @@
 One Python program that runs on a Linux server and manages your pfSense firewalls over SSH. Nothing has to be installed on the firewalls.
 
 - **Fleet**: health of every firewall (version, CPU, memory, disk, uptime, gateways), grouped by client.
-- **Backups**: pulls `config.xml` every 6 hours and saves a copy only when the config has changed. Shows what changed between copies.
-- **Changes**: creates or updates aliases, and adds firewall rules, on many firewalls at once. A preview shows what each firewall would do before anything changes. Each firewall is backed up before the change and again after it.
-- **Logs**: every firewall sends its firewall log here, and you see them together in one live view.
+- **Alerts**: email and/or webhook (Slack, Mattermost, Discord, ntfy) when a firewall stops answering, a gateway goes down, disk fills up, a certificate is about to expire, a scheduled backup fails, or a config is changed outside pfleet. A second message is sent when the problem clears.
+- **Maintenance**: certificate expiry across the fleet (webGUI, CAs, VPN certs), plus pending pfSense and package updates, checked every 12 hours.
+- **Backups**: pulls `config.xml` every 6 hours and saves a copy only when the config has changed. Shows what changed between copies. Old backups are pruned on a retention policy, and each new backup can be copied off-site, encrypted with [age](https://age-encryption.org).
+- **Changes**: creates, updates and deletes aliases and firewall rules on many firewalls at once. A preview shows what each firewall would do before anything changes. Each firewall is backed up before the change and again after it. Any applied change can be undone from the history.
+- **Logs**: every firewall sends its firewall log here. A live view, plus a searchable history (by firewall, IP, port, action and time) kept for 14 days by default, with CSV export.
 
-Needs Python 3.8+ and the `ssh` command on the server, plus pfSense Plus 23.01+ or CE 2.7+ on the firewalls.
+Needs Python 3.8+ and the `ssh` command on the server, plus pfSense Plus 23.01+ or CE 2.7+ on the firewalls. For encrypted off-site copies, install `age` on the server (`apt install age`).
 
 ## Try it first (no firewalls touched)
 
@@ -63,7 +65,29 @@ journalctl -u pfleet -f
 | `--syslog-port` | 5140 | UDP, where firewalls send logs |
 | `--poll` | 60 | seconds between health checks |
 | `--backup-hours` | 6 | hours between scheduled backups |
-| `--data` | `./pfleet-data` | database, SSH key, backups |
+| `--data` | `./pfleet-data` | database, SSH key, backups, log history |
+
+Everything else (alert delivery, thresholds, backup retention, off-site target, log retention) is set in the web UI under **Settings**.
+
+## Alerts
+
+Set an email address and SMTP server, or a webhook URL, or both, then press **Send test alert**.
+
+| Alert | When | Clears |
+|---|---|---|
+| Unreachable | health checks fail for longer than the delay (default 3 min) | sends a "resolved" message |
+| Gateway down | a gateway reports `down` for longer than the delay | yes |
+| Disk | disk use at or above the threshold (default 90%) | yes |
+| Certificate | a cert or CA expires within the warning window (default 30 days) | yes; mute unused certs on **Maintenance** |
+| Backup failed | a scheduled backup fails on a firewall that otherwise answers | yes |
+| Config changed outside pfleet | a backup finds a change pfleet didn't make; shows pfSense's own description of who changed what | one-off notice |
+| Off-site copy failing | the off-site copy fails | yes |
+
+## Backup retention and off-site copies
+
+- Every backup is kept for 30 days, then the newest backup of each month for 12 months. The newest backup of each firewall is never deleted. Pruning runs daily.
+- **Off-site target** is either a mounted folder (`/mnt/nas/pfleet`) or `user@host:/path`. For an SSH target, add pfleet's public key (shown on Settings) to that account's `authorized_keys`. pfleet doesn't prune the off-site copies.
+- **Encryption**: create a key pair on another machine with `age-keygen -o pfleet-offsite.key` and paste the `age1…` public key into Settings. Keep the private key off the pfleet server. Decrypt a copy with `age -d -i pfleet-offsite.key file.xml.age > config.xml`.
 
 ## Security notes
 
@@ -80,4 +104,6 @@ Download it from **Backups**. Then on the firewall, go to **Diagnostics → Back
 - **Alias**: creates the alias, or replaces its entries if it already exists. If nothing differs, the firewall is left alone. The alias type must match the existing one.
 - **Rule**: added at the top of that interface's rules. pfleet recognises its own rules by their description, so pushing the same rule twice does nothing. If the rule refers to an alias, push the alias first.
 - If a firewall can't be backed up, pfleet makes no change to it.
-- Removing aliases and rules isn't built in yet. Do that in the pfSense GUI.
+- **Delete alias**: refused on any firewall where a rule, NAT entry or another alias still uses it.
+- **Delete rule**: matched by interface and exact description. Floating rules are never touched. If two rules match, that firewall is skipped.
+- **Undo** applies the reverse change; it doesn't restore a whole config.xml, so other edits made since are kept. It refuses if the alias was changed again after pfleet set it. A deleted rule is put back exactly as it was, at its old position. An undo can't itself be undone.

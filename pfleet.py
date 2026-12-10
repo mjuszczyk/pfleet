@@ -7,7 +7,13 @@ Talks to each firewall over SSH (key auth, nothing to install on the boxes).
   * Config backups     - pulls config.xml on a schedule, keeps every changed version, diffs
   * Push changes       - create/update aliases and add firewall rules on many boxes at once,
                          with a dry-run preview and an automatic backup before every change
-  * Central logs       - every box sends filterlog via remote syslog; one live view
+  * Undo / delete      - undo any applied change; delete aliases and rules
+  * Central logs       - every box sends filterlog via remote syslog; live view plus
+                         searchable history in SQLite with a retention period
+  * Alerts             - email / webhook when a box is down, a gateway is down, disk is full,
+                         a certificate is expiring, a backup fails or config changes outside pfleet
+  * Maintenance        - certificate expiry and pending pfSense / package updates across the fleet
+  * Retention/off-site - prunes old backups; optional age-encrypted copy to a dir or ssh host
 
 Python 3.8+ standard library and the `ssh` / `ssh-keygen` commands only.
 Requires pfSense Plus 23.01+ or CE 2.7+ on the firewalls.
@@ -21,26 +27,35 @@ import base64
 import collections
 import concurrent.futures as cf
 import difflib
+import io
+import csv
 import getpass
 import hashlib
 import hmac
 import ipaddress
 import json
 import os
+import queue
 import random
 import re
 import secrets
+import shlex
+import shutil
+import smtplib
 import socket
 import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.request
+from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.1"
+VERSION = "0.2"
 
 # ============================================================== validation ==
 
@@ -174,7 +189,127 @@ def validate_change(kind, p):
         port = f":{dport}" if dport else ""
         return payload, f"{action} {proto} {src} -> {dst}{port} on {iface} \"{descr}\""
 
+    if kind == "alias_delete":
+        name = (p.get("name") or "").strip()
+        if not ALIAS_RE.match(name):
+            raise Invalid("alias name: letters, digits, _ ; max 31; needs a letter")
+        return {"name": name}, f"delete alias {name}"
+
+    if kind == "rule_delete":
+        iface = (p.get("interface") or "").strip().lower()
+        descr = clean_text(p.get("descr"), 52)
+        if not IFACE_RE.match(iface):
+            raise Invalid("interface is the internal name: wan, lan, opt1 ...")
+        if not descr:
+            raise Invalid("give the exact description of the rule to delete")
+        return {"interface": iface, "descr": descr}, f"delete rule \"{descr}\" on {iface}"
+
     raise Invalid("unknown change type")
+
+
+# ---------------------------------------------------------------- settings --
+
+DEFAULTS = {
+    # alerts
+    "alert_email": "", "smtp_host": "", "smtp_port": "587", "smtp_security": "starttls",
+    "smtp_user": "", "smtp_pass": "", "smtp_from": "",
+    "webhook_url": "", "webhook_format": "json",
+    "alert_after_min": "3", "disk_pct": "90", "cert_days": "30", "alert_drift": "1",
+    "cert_ignore": "[]",
+    # backups
+    "keep_all_days": "30", "keep_monthly": "12", "offsite_target": "", "offsite_age": "",
+    # logs
+    "log_days": "14", "log_pass": "0",
+}
+SECRET_KEYS = ("smtp_pass",)
+NUM_KEYS = {"smtp_port": (1, 65535), "alert_after_min": (1, 1440), "disk_pct": (50, 100),
+            "cert_days": (1, 365), "keep_all_days": (1, 3650), "keep_monthly": (0, 600),
+            "log_days": (0, 3650)}
+EMAIL_RE = re.compile(r"^[^@\s,;<>\"']+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$")
+OFFSITE_LOCAL_RE = re.compile(r"^/(?!.*\.\.)[\w./ -]{0,250}$")
+OFFSITE_SSH_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}@[A-Za-z0-9][A-Za-z0-9.\-]{0,252}:(?!.*\.\.)[\w./-]{1,250}$")
+AGE_RE = re.compile(r"^age1[0-9a-z]{58}$")
+
+
+def validate_settings(p):
+    """Return the dict of settings to write (only keys that were sent)."""
+    out = {}
+    for k, v in p.items():
+        if k not in DEFAULTS or k == "cert_ignore":
+            continue
+        v = clean_text(v, 500)
+        if k in NUM_KEYS:
+            lo, hi = NUM_KEYS[k]
+            if not v.isdigit() or not lo <= int(v) <= hi:
+                raise Invalid(f"{k.replace('_', ' ')} must be a number from {lo} to {hi}")
+        elif k in ("alert_drift", "log_pass"):
+            v = "1" if v in ("1", "true", "True", "on") else "0"
+        elif k == "smtp_security" and v not in ("starttls", "ssl", "none"):
+            raise Invalid("SMTP security must be starttls, ssl or none")
+        elif k == "webhook_format" and v not in ("json", "plain"):
+            raise Invalid("webhook format must be json or plain")
+        elif k == "alert_email" and v:
+            v = ", ".join(e for e in re.split(r"[\s,;]+", v) if e)
+            if not all(EMAIL_RE.match(e) for e in v.split(", ")):
+                raise Invalid("alert email: one or more addresses, comma separated")
+        elif k == "smtp_from" and v and not EMAIL_RE.match(v):
+            raise Invalid("'from' must be an email address")
+        elif k == "smtp_host" and v and not HOST_RE.match(v):
+            raise Invalid("SMTP server must be a hostname or IP")
+        elif k == "webhook_url" and v and not re.match(r"^https?://[^\s\"'<>]+$", v):
+            raise Invalid("webhook URL must start with http:// or https://")
+        elif k == "offsite_target" and v and not (OFFSITE_LOCAL_RE.match(v) or OFFSITE_SSH_RE.match(v)):
+            raise Invalid("off-site target: an absolute folder like /mnt/nas/pfleet, or user@host:/path")
+        elif k == "offsite_age" and v and not AGE_RE.match(v):
+            raise Invalid("age recipient must look like age1... (from age-keygen)")
+        elif k == "smtp_pass" and not v:
+            continue  # blank = keep the saved password
+        out[k] = v
+    if p.get("smtp_pass_clear"):
+        out["smtp_pass"] = ""
+    return out
+
+
+class Settings:
+    def __init__(self, db):
+        self.db = db
+        self._cache, self._ts = None, 0
+        self.lock = threading.Lock()
+
+    def all(self):
+        with self.lock:
+            if self._cache is None or time.time() - self._ts > 5:
+                s = dict(DEFAULTS)
+                s.update({r["k"]: r["v"] for r in self.db.q("SELECT k, v FROM settings")})
+                self._cache, self._ts = s, time.time()
+            return dict(self._cache)
+
+    def num(self, k):
+        lo, hi = NUM_KEYS[k]
+        try:
+            return min(hi, max(lo, int(self.all()[k])))
+        except ValueError:
+            return int(DEFAULTS[k])
+
+    def set_many(self, d):
+        for k, v in d.items():
+            self.db.x("INSERT INTO settings(k, v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+        with self.lock:
+            self._cache = None
+
+    def public(self):
+        s = self.all()
+        for k in SECRET_KEYS:
+            s[k + "_set"] = bool(s[k])
+            s[k] = ""
+        s["cert_ignore"] = sorted(self.cert_ignored())
+        return s
+
+    def cert_ignored(self):
+        try:
+            return set(json.loads(self.all()["cert_ignore"] or "[]"))
+        except ValueError:
+            return set()
 
 
 # ================================================================= pfSense ==
@@ -218,6 +353,36 @@ $o['ifaces'] = [];
 foreach ((array)config_get_path('interfaces', []) as $k => $v) $o['ifaces'][$k] = $v['descr'] ?? strtoupper($k);
 $o['aliases'] = count((array)config_get_path('aliases/alias', []));
 $o['rules'] = count((array)config_get_path('filter/rule', []));
+$o['certs'] = [];
+$gui = (string)config_get_path('system/webgui/ssl-certref', '');
+foreach (['ca'=>'ca', 'cert'=>'cert'] as $sect => $kind) {
+  foreach ((array)config_get_path($sect, []) as $c) {
+    if (!is_array($c) || empty($c['crt'])) continue;
+    $x = @openssl_x509_parse(base64_decode($c['crt']));
+    if (!$x) continue;
+    $o['certs'][] = ['refid'=>(string)($c['refid'] ?? ''), 'descr'=>(string)($c['descr'] ?? ''), 'kind'=>$kind,
+                     'expires'=>(int)($x['validTo_time_t'] ?? 0), 'gui'=>($c['refid'] ?? '') === $gui && $gui !== ''];
+    if (count($o['certs']) >= 200) break 2;
+  }
+}
+out($o);
+"""
+
+PHP["updates"] = r"""
+require_once("pkg-utils.inc");
+$o = ['ok'=>true, 'system'=>null, 'packages'=>[]];
+if (function_exists('get_system_pkg_version')) {
+  $s = get_system_pkg_version(false, false);
+  if (is_array($s)) $o['system'] = ['installed'=>(string)($s['installed_version'] ?? ''), 'available'=>(string)($s['version'] ?? ''),
+                                    'update'=>($s['pkg_version_compare'] ?? '') === '<'];
+}
+exec('/usr/local/sbin/pkg-static version -vRl "<" 2>/dev/null', $lines);
+foreach ((array)$lines as $l) {
+  if (strpos($l, 'pfSense-pkg-') !== 0) continue;
+  if (preg_match('/^(\S+?)-(\d\S*)\s+<.*remote has (\S+?)\)?$/', trim($l), $m))
+    $o['packages'][] = ['name'=>substr($m[1], 12), 'installed'=>$m[2], 'available'=>$m[3]];
+  else $o['packages'][] = ['name'=>trim($l), 'installed'=>'', 'available'=>''];
+}
 out($o);
 """
 
@@ -232,9 +397,13 @@ foreach ((array)config_get_path('interfaces', []) as $k => $v)
 $before = null;
 if ($idx !== null) {
   $before = ['type'=>$aliases[$idx]['type'] ?? '',
-             'entries'=>preg_split('/\s+/', trim($aliases[$idx]['address'] ?? ''), -1, PREG_SPLIT_NO_EMPTY)];
+             'entries'=>preg_split('/\s+/', trim($aliases[$idx]['address'] ?? ''), -1, PREG_SPLIT_NO_EMPTY),
+             'descr'=>$aliases[$idx]['descr'] ?? ''];
   if ($before['type'] !== $P['type']) out(['ok'=>false, 'error'=>"alias exists with type {$before['type']}"]);
 }
+if (!empty($P['create_only']) && $before !== null) out(['ok'=>false, 'error'=>'alias exists again - not restoring over it']);
+if (($P['expect'] ?? null) !== null && ($before === null || $before['entries'] !== $P['expect']))
+  out(['ok'=>false, 'error'=>'alias was changed after pfleet set it - not undoing']);
 $after = ['type'=>$P['type'], 'entries'=>$P['entries']];
 $changed = $before === null || $before['entries'] !== $P['entries'] || ($aliases[$idx]['descr'] ?? '') !== $P['descr'];
 $action = $before === null ? 'create' : ($changed ? 'update' : 'none');
@@ -282,7 +451,98 @@ if (is_array($seps) && $seps) {
 }
 save_or_fail("pfleet: add rule {$P['descr']}");
 filter_configure();
-out(['ok'=>true, 'action'=>'create', 'applied'=>true, 'note'=>"added at the top of $if"]);
+out(['ok'=>true, 'action'=>'create', 'applied'=>true, 'tracker'=>(string)$tr, 'note'=>"added at the top of $if"]);
+"""
+
+PHP["alias_delete"] = r"""
+need_writable();
+$aliases = config_get_path('aliases/alias', []); if (!is_array($aliases)) $aliases = [];
+$idx = null;
+foreach ($aliases as $i => $a) if (($a['name'] ?? '') === $P['name']) { $idx = $i; break; }
+if ($idx === null) out(['ok'=>true, 'action'=>'none', 'note'=>'no such alias here']);
+$cur = preg_split('/\s+/', trim($aliases[$idx]['address'] ?? ''), -1, PREG_SPLIT_NO_EMPTY);
+if (($P['expect'] ?? null) !== null && $cur !== $P['expect'])
+  out(['ok'=>false, 'error'=>'alias was changed after pfleet set it - not deleting']);
+$n = $P['name']; $used = [];
+$has = function($v) use ($n) { return is_string($v) && in_array($n, preg_split('/[\s,]+/', $v), true); };
+foreach (['filter/rule'=>'rule', 'nat/rule'=>'port forward', 'nat/outbound/rule'=>'outbound NAT'] as $path => $what) {
+  foreach ((array)config_get_path($path, []) as $r) {
+    if (!is_array($r)) continue;
+    $hit = $has($r['target'] ?? null) || $has($r['local-port'] ?? null);
+    foreach (['source', 'destination'] as $side)
+      foreach (['address', 'port', 'network'] as $f)
+        if (isset($r[$side]) && is_array($r[$side]) && $has($r[$side][$f] ?? null)) $hit = true;
+    if ($hit) $used[] = "$what '" . ($r['descr'] ?? '') . "'";
+  }
+}
+foreach ($aliases as $i => $a) if ($i !== $idx && $has($a['address'] ?? null)) $used[] = "alias " . ($a['name'] ?? '');
+if ($used) out(['ok'=>false, 'error'=>'still used by ' . implode(', ', array_slice(array_unique($used), 0, 5))]);
+$before = ['type'=>$aliases[$idx]['type'] ?? '', 'entries'=>$cur, 'descr'=>$aliases[$idx]['descr'] ?? ''];
+if ($P['dry']) out(['ok'=>true, 'action'=>'delete', 'before'=>$before]);
+array_splice($aliases, $idx, 1);
+config_set_path('aliases/alias', $aliases);
+save_or_fail("pfleet: delete alias $n");
+filter_configure();
+out(['ok'=>true, 'action'=>'delete', 'applied'=>true, 'before'=>$before]);
+"""
+
+PHP["rule_delete"] = r"""
+need_writable();
+$if = $P['interface'];
+$rules = config_get_path('filter/rule', []); if (!is_array($rules)) $rules = [];
+$idx = null; $pos = 0; $k = 0; $found = 0;
+foreach ($rules as $i => $r) {
+  if (($r['interface'] ?? '') !== $if || !empty($r['floating'])) continue;
+  $match = ($P['tracker'] ?? '') !== '' ? (string)($r['tracker'] ?? '') === $P['tracker'] : ($r['descr'] ?? '') === $P['descr'];
+  if ($match) { if ($idx === null) { $idx = $i; $pos = $k; } $found++; }
+  $k++;
+}
+if ($idx === null) out(['ok'=>true, 'action'=>'none', 'note'=>"no matching rule on $if"]);
+if ($found > 1) out(['ok'=>false, 'error'=>"$found rules on $if match - delete by hand"]);
+if ($P['dry']) out(['ok'=>true, 'action'=>'delete', 'note'=>"would remove rule #" . ($pos + 1) . " on $if"]);
+$removed = $rules[$idx];
+array_splice($rules, $idx, 1);
+config_set_path('filter/rule', $rules);
+$seps = config_get_path("filter/separator/$if", []);
+if (is_array($seps) && $seps) {
+  foreach ($seps as $sk => $sep)
+    if (isset($sep['row'][0]) && preg_match('/^fr(\d+)$/', $sep['row'][0], $m) && (int)$m[1] > $pos) $seps[$sk]['row'][0] = 'fr' . ((int)$m[1] - 1);
+  config_set_path("filter/separator/$if", $seps);
+}
+save_or_fail("pfleet: delete rule {$P['descr']}");
+filter_configure();
+out(['ok'=>true, 'action'=>'delete', 'applied'=>true, 'rule'=>$removed, 'pos'=>$pos, 'note'=>"removed rule #" . ($pos + 1) . " on $if"]);
+"""
+
+PHP["rule_restore"] = r"""
+need_writable();
+$if = $P['interface']; $new = $P['rule'];
+if (!is_array($new) || ($new['interface'] ?? '') !== $if) out(['ok'=>false, 'error'=>'bad rule data']);
+if (!config_get_path("interfaces/$if")) out(['ok'=>false, 'error'=>"no interface '$if' here"]);
+$rules = config_get_path('filter/rule', []); if (!is_array($rules)) $rules = [];
+foreach ($rules as $r)
+  if (($new['tracker'] ?? '') !== '' && (string)($r['tracker'] ?? '') === (string)$new['tracker'])
+    out(['ok'=>true, 'action'=>'none', 'note'=>'rule is already there']);
+$at = null; $k = 0; $last = null;
+foreach ($rules as $i => $r) {
+  if (($r['interface'] ?? '') !== $if || !empty($r['floating'])) continue;
+  if ($k == (int)$P['pos']) { $at = $i; break; }
+  $k++; $last = $i;
+}
+$pos = $at === null ? $k : (int)$P['pos'];
+if ($at === null) $at = $last === null ? count($rules) : $last + 1;
+if ($P['dry']) out(['ok'=>true, 'action'=>'create', 'note'=>"would put the rule back at #" . ($pos + 1) . " on $if"]);
+array_splice($rules, $at, 0, [$new]);
+config_set_path('filter/rule', $rules);
+$seps = config_get_path("filter/separator/$if", []);
+if (is_array($seps) && $seps) {
+  foreach ($seps as $sk => $sep)
+    if (isset($sep['row'][0]) && preg_match('/^fr(\d+)$/', $sep['row'][0], $m) && (int)$m[1] >= $pos) $seps[$sk]['row'][0] = 'fr' . ((int)$m[1] + 1);
+  config_set_path("filter/separator/$if", $seps);
+}
+save_or_fail("pfleet: restore rule " . ($new['descr'] ?? ''));
+filter_configure();
+out(['ok'=>true, 'action'=>'create', 'applied'=>true, 'note'=>"put back at #" . ($pos + 1) . " on $if"]);
 """
 
 
@@ -330,6 +590,24 @@ class SSH:
             raise RuntimeError(msg.splitlines()[-1][:300])
         return out
 
+    def copy_out(self, src, target, sub, fname):
+        """Copy a local file to user@host:/path/<sub>/<fname> with pfleet's key.
+        target/sub/fname are validated to letters, digits and ./_- so nothing needs quoting."""
+        userhost, _, rpath = target.partition(":")
+        rdir = rpath.rstrip("/") + "/" + sub
+        opts = ["-i", self.key, "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10",
+                "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={self.known}",
+                "-o", "LogLevel=ERROR"]
+        for cmd in (["ssh", *opts, "--", userhost, "mkdir -p " + shlex.quote(rdir)],
+                    ["scp", "-q", *opts, "--", src, f"{userhost}:{rdir}/{fname}"]):
+            try:
+                p = subprocess.run(cmd, capture_output=True, timeout=120)
+            except subprocess.TimeoutExpired:
+                raise RuntimeError("timed out copying to " + userhost)
+            if p.returncode:
+                msg = p.stderr.decode("utf-8", "replace").strip() or f"exit {p.returncode}"
+                raise RuntimeError(msg.splitlines()[-1][:300])
+
 
 class DemoSSH:
     """Pretend fleet. The firewall whose name ends in -down is always unreachable."""
@@ -341,12 +619,21 @@ class DemoSSH:
     def pubkey(self):
         return "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoDemoDemoDemoDemoDemoDemoDemoDemo pfleet"
 
+    def copy_out(self, src, target, sub, fname):
+        raise RuntimeError("ssh off-site targets are disabled in demo mode - use a local folder")
+
     def _st(self, fw):
         return self.state.setdefault(fw["name"], {
             "aliases": {"Mgmt_Hosts": ("host", ["10.0.0.5", "10.0.0.6"])},
             "rules": ["Default allow LAN to any"],
             "ver": random.choice(["25.07.1-RELEASE", "25.07-RELEASE", "24.11-RELEASE"]),
             "boot": time.time() - random.randint(3600, 90 * 86400),
+            "certs": [{"refid": "gui1", "descr": "webConfigurator default", "kind": "cert",
+                       "expires": int(time.time() + random.choice([9, 21, 140, 300]) * 86400), "gui": True},
+                      {"refid": "ca1", "descr": "OpenVPN CA", "kind": "ca",
+                       "expires": int(time.time() + random.randint(400, 3000) * 86400), "gui": False},
+                      {"refid": "vpn1", "descr": "OpenVPN server", "kind": "cert",
+                       "expires": int(time.time() + random.choice([45, 200, 700]) * 86400), "gui": False}],
         })
 
     def _reach(self, fw):
@@ -383,12 +670,22 @@ class DemoSSH:
                         "uptime": int(time.time() - st["boot"]), "load": [round(random.uniform(.05, 1.2), 2)] * 3,
                         "ncpu": 4, "mem_pct": round(random.uniform(18, 45), 1), "disk_pct": 7.4,
                         "gateways": gws, "ifaces": {"wan": "WAN", "lan": "LAN", "opt1": "GUEST"},
-                        "aliases": len(st["aliases"]), "rules": len(st["rules"])}
+                        "aliases": len(st["aliases"]), "rules": len(st["rules"]), "certs": st["certs"]}
+            if kind == "updates":
+                latest = "25.07.1"
+                cur = st["ver"].replace("-RELEASE", "")
+                pk = [{"name": "suricata", "installed": "7.0.6", "available": "7.0.8"}] if fw["name"].startswith("bolt") else []
+                return {"ok": True, "system": {"installed": cur, "available": latest, "update": cur != latest},
+                        "packages": pk}
             if kind == "alias":
                 before = st["aliases"].get(p["name"])
-                b = {"type": before[0], "entries": before[1]} if before else None
+                b = {"type": before[0], "entries": before[1], "descr": ""} if before else None
                 if before and before[0] != p["type"]:
                     return {"ok": False, "error": f"alias exists with type {before[0]}"}
+                if p.get("create_only") and before:
+                    return {"ok": False, "error": "alias exists again - not restoring over it"}
+                if p.get("expect") is not None and (not before or before[1] != p["expect"]):
+                    return {"ok": False, "error": "alias was changed after pfleet set it - not undoing"}
                 changed = not before or before[1] != p["entries"]
                 action = "create" if not before else ("update" if changed else "none")
                 if not p["dry"] and changed:
@@ -405,8 +702,35 @@ class DemoSSH:
                     return {"ok": True, "action": "none", "note": "a rule with this description already exists"}
                 if not p["dry"]:
                     st["rules"].insert(0, p["descr"])
-                return {"ok": True, "action": "create", "applied": not p["dry"],
+                return {"ok": True, "action": "create", "applied": not p["dry"], "tracker": "",
                         "note": f"{'added' if not p['dry'] else 'would be added'} at the top of {p['interface']}"}
+            if kind == "alias_delete":
+                before = st["aliases"].get(p["name"])
+                if not before:
+                    return {"ok": True, "action": "none", "note": "no such alias here"}
+                if p.get("expect") is not None and before[1] != p["expect"]:
+                    return {"ok": False, "error": "alias was changed after pfleet set it - not deleting"}
+                if not p["dry"]:
+                    del st["aliases"][p["name"]]
+                return {"ok": True, "action": "delete", "applied": not p["dry"],
+                        "before": {"type": before[0], "entries": before[1], "descr": ""}}
+            if kind == "rule_delete":
+                if p["descr"] not in st["rules"]:
+                    return {"ok": True, "action": "none", "note": f"no matching rule on {p['interface']}"}
+                pos = st["rules"].index(p["descr"])
+                if p["dry"]:
+                    return {"ok": True, "action": "delete", "note": f"would remove rule #{pos + 1}"}
+                st["rules"].remove(p["descr"])
+                return {"ok": True, "action": "delete", "applied": True, "pos": pos,
+                        "rule": {"interface": p["interface"], "descr": p["descr"], "tracker": ""},
+                        "note": f"removed rule #{pos + 1}"}
+            if kind == "rule_restore":
+                d = p["rule"].get("descr", "")
+                if d in st["rules"]:
+                    return {"ok": True, "action": "none", "note": "rule is already there"}
+                if not p["dry"]:
+                    st["rules"].insert(min(p["pos"], len(st["rules"])), d)
+                return {"ok": True, "action": "create", "applied": not p["dry"], "note": f"put back at #{p['pos'] + 1}"}
         raise RuntimeError("unknown call")
 
 
@@ -420,7 +744,13 @@ CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY, fw_id INTEGER, ts REA
   path TEXT, size INTEGER, reason TEXT);
 CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, summary TEXT,
   params TEXT, results TEXT);
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS alerts(id INTEGER PRIMARY KEY, fw_id INTEGER, key TEXT, msg TEXT,
+  opened REAL, resolved REAL);
+CREATE INDEX IF NOT EXISTS alerts_open ON alerts(fw_id, resolved);
+CREATE TABLE IF NOT EXISTS updates(fw_id INTEGER PRIMARY KEY, ts REAL, data TEXT, error TEXT);
 """
+MIGRATIONS = ["ALTER TABLE changes ADD COLUMN undone REAL"]
 
 
 class DB:
@@ -430,6 +760,11 @@ class DB:
         self.lock = threading.Lock()
         with self.lock:
             self.c.executescript(SCHEMA)
+            for m in MIGRATIONS:
+                try:
+                    self.c.execute(m)
+                except sqlite3.OperationalError:
+                    pass  # already applied
             self.c.commit()
 
     def q(self, sql, args=()):
@@ -443,15 +778,154 @@ class DB:
             return cur.lastrowid
 
 
+def safe_name(s):
+    return re.sub(r"[^\w.-]", "_", s)
+
+
+def label(fw):
+    return f"{fw['client']} / {fw['name']}" if fw.get("client") else fw["name"]
+
+
+# ================================================================= alerts ==
+
+class Notifier:
+    """Email (SMTP) and/or webhook. send() never blocks the caller."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self.last_error, self.last_ok = "", 0
+
+    def configured(self, s=None):
+        s = s or self.settings.all()
+        return bool((s["alert_email"] and s["smtp_host"]) or s["webhook_url"])
+
+    def send(self, subject, body):
+        threading.Thread(target=self.deliver, args=(subject, body), daemon=True).start()
+
+    def deliver(self, subject, body):
+        """Send now; return a list of error strings (empty = delivered everywhere)."""
+        s, errs = self.settings.all(), []
+        if s["alert_email"] and s["smtp_host"]:
+            try:
+                self._email(s, subject, body)
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"email: {e}")
+        if s["webhook_url"]:
+            try:
+                self._hook(s, subject, body)
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"webhook: {e}")
+        if errs:
+            self.last_error = time.strftime("%Y-%m-%d %H:%M ") + "; ".join(errs)
+            print("[alert] delivery failed:", "; ".join(errs))
+        elif self.configured(s):
+            self.last_ok, self.last_error = time.time(), ""
+        return errs
+
+    def _email(self, s, subject, body):
+        msg = EmailMessage()
+        msg["Subject"] = subject
+        msg["From"] = s["smtp_from"] or s["smtp_user"] or "pfleet@localhost"
+        msg["To"] = s["alert_email"]
+        msg.set_content(body)
+        port, ctx = int(s["smtp_port"]), ssl.create_default_context()
+        if s["smtp_security"] == "ssl":
+            srv = smtplib.SMTP_SSL(s["smtp_host"], port, timeout=20, context=ctx)
+        else:
+            srv = smtplib.SMTP(s["smtp_host"], port, timeout=20)
+        with srv:
+            if s["smtp_security"] == "starttls":
+                srv.starttls(context=ctx)
+            if s["smtp_user"]:
+                srv.login(s["smtp_user"], s["smtp_pass"])
+            srv.send_message(msg)
+
+    def _hook(self, s, subject, body):
+        text = f"{subject}\n{body}"
+        if s["webhook_format"] == "plain":  # e.g. ntfy
+            data = body.encode()
+            headers = {"Content-Type": "text/plain; charset=utf-8",
+                       "Title": subject.encode("ascii", "replace").decode()}
+        else:  # Slack / Mattermost / Discord / generic
+            data = json.dumps({"text": text, "content": text[:1900]}).encode()
+            headers = {"Content-Type": "application/json"}
+        req = urllib.request.Request(s["webhook_url"], data=data, headers=headers, method="POST")
+        with urllib.request.urlopen(req, timeout=15) as r:
+            r.read(1000)
+
+
+class Alerts:
+    """Open/resolve alert state per (firewall, key) and notify on each transition.
+    fw_id 0 is the pfleet server itself (off-site copies)."""
+
+    def __init__(self, db, notifier):
+        self.db, self.notifier = db, notifier
+        self.pending = {}
+        self.lock = threading.Lock()
+
+    def update(self, fw_id, who, prefixes, conds):
+        """conds = {key: (message, delay_seconds)} for conditions that are true right now.
+        Open alerts whose key starts with one of `prefixes` but isn't in conds get resolved."""
+        now, notes = time.time(), []
+        with self.lock:
+            open_rows = {r["key"]: r for r in self.db.q(
+                "SELECT * FROM alerts WHERE fw_id=? AND resolved IS NULL", (fw_id,))}
+            for key, (msg, delay) in conds.items():
+                first = self.pending.setdefault((fw_id, key), now)
+                if key in open_rows:
+                    if open_rows[key]["msg"] != msg:
+                        self.db.x("UPDATE alerts SET msg=? WHERE id=?", (msg, open_rows[key]["id"]))
+                elif now - first >= delay:
+                    self.db.x("INSERT INTO alerts(fw_id, key, msg, opened) VALUES(?,?,?,?)", (fw_id, key, msg, now))
+                    notes.append(("ALERT", msg))
+            for key, row in open_rows.items():
+                if key not in conds and key.startswith(prefixes):
+                    self.db.x("UPDATE alerts SET resolved=? WHERE id=?", (now, row["id"]))
+                    notes.append(("RESOLVED", row["msg"]))
+            for k in [k for k in self.pending if k[0] == fw_id and k[1].startswith(prefixes) and k[1] not in conds]:
+                del self.pending[k]
+        for kind, msg in notes:
+            self.notify(kind, who, msg)
+
+    def event(self, fw_id, who, key, msg):
+        now = time.time()
+        self.db.x("INSERT INTO alerts(fw_id, key, msg, opened, resolved) VALUES(?,?,?,?,?)", (fw_id, key, msg, now, now))
+        self.notify("NOTICE", who, msg)
+
+    def notify(self, kind, who, msg):
+        if not self.notifier.configured():
+            return
+        self.notifier.send(f"[pfleet] {kind}: {who} - {msg}"[:200],
+                           f"{kind}\nFirewall: {who}\n{msg}\n\nTime: {time.strftime('%Y-%m-%d %H:%M:%S %Z')}\n")
+
+    def forget(self, fw_id):
+        with self.lock:
+            self.db.x("DELETE FROM alerts WHERE fw_id=?", (fw_id,))
+            for k in [k for k in self.pending if k[0] == fw_id]:
+                del self.pending[k]
+
+    def listing(self, days=14):
+        sql = ("SELECT a.*, f.name, f.client FROM alerts a LEFT JOIN firewalls f ON f.id=a.fw_id "
+               "WHERE {} ORDER BY a.opened DESC LIMIT 200")
+        return {"active": self.db.q(sql.format("a.resolved IS NULL")),
+                "recent": self.db.q(sql.format("a.resolved IS NOT NULL AND a.opened > ?"), (time.time() - days * 86400,))}
+
+
 # ================================================================== fleet ==
 
+REV_RE = re.compile(rb"<revision>.*?<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>", re.S)
+
+
 class Fleet:
-    def __init__(self, db, ssh, data_dir, poll_s, backup_h):
-        self.db, self.ssh = db, ssh
+    def __init__(self, db, ssh, data_dir, poll_s, backup_h, settings, alerts):
+        self.db, self.ssh, self.settings, self.alerts = db, ssh, settings, alerts
         self.backup_dir = os.path.join(data_dir, "backups")
         os.makedirs(self.backup_dir, mode=0o700, exist_ok=True)
         self.poll_s, self.backup_h = poll_s, backup_h
         self.push_lock = threading.Lock()
+        self.offsite_status = {"ts": 0, "ok": None, "error": ""}
+        self.last_prune = {"ts": 0, "removed": 0}
+        self.updates_busy = threading.Lock()
 
     def firewalls(self):
         return self.db.q("SELECT * FROM firewalls ORDER BY client COLLATE NOCASE, name COLLATE NOCASE")
@@ -461,6 +935,11 @@ class Fleet:
         if not r:
             raise Invalid("no such firewall")
         return r[0]
+
+    def forget(self, fw_id):
+        for t in ("health", "updates"):
+            self.db.x(f"DELETE FROM {t} WHERE fw_id=?", (fw_id,))
+        self.alerts.forget(fw_id)
 
     # ---- health
     def poll(self, fw):
@@ -474,7 +953,57 @@ class Fleet:
                      ON CONFLICT(fw_id) DO UPDATE SET ts=excluded.ts, ok=excluded.ok, error=excluded.error,
                      data=COALESCE(excluded.data, health.data)""",
                   (fw["id"], time.time(), ok, json.dumps(data) if data else None, err))
+        try:
+            self.check_health_alerts(fw, ok, data, err)
+        except Exception as e:  # noqa: BLE001
+            print(f"[alert] {fw['name']}: {e}")
         return ok
+
+    def check_health_alerts(self, fw, ok, data, err):
+        delay = self.settings.num("alert_after_min") * 60
+        if not ok:
+            # unreachable: don't touch gateway/disk/cert alerts, we can't see them
+            return self.alerts.update(fw["id"], label(fw), ("down",), {"down": (f"unreachable: {err}"[:300], delay)})
+        conds, now = {}, time.time()
+        for g in data.get("gateways") or []:
+            if "down" in str(g.get("status", "")):
+                conds["gw:" + str(g.get("name"))] = (f"gateway {g.get('name')} is down (loss {g.get('loss') or '?'})", delay)
+        disk = data.get("disk_pct")
+        if disk is not None and disk >= self.settings.num("disk_pct"):
+            conds["disk"] = (f"disk {disk}% full", 0)
+        cert_days, muted = self.settings.num("cert_days"), self.settings.cert_ignored()
+        for c in data.get("certs") or []:
+            if not c.get("expires") or f"{fw['id']}:{c.get('refid')}" in muted:
+                continue
+            days = (c["expires"] - now) / 86400
+            if days < cert_days:
+                when = time.strftime("%Y-%m-%d", time.localtime(c["expires"]))
+                state = "EXPIRED" if days < 0 else f"expires in {int(days)} days"
+                conds["cert:" + str(c.get("refid"))] = (f"certificate '{c.get('descr')}' {state} ({when})", 0)
+        self.alerts.update(fw["id"], label(fw), ("down", "gw:", "disk", "cert:"), conds)
+
+    # ---- updates
+    def check_updates(self, fw):
+        try:
+            data, err = self.ssh.call(fw, "updates", {}, timeout=240), None
+            if not data.get("ok"):
+                data, err = None, data.get("error", "failed")
+        except Exception as e:  # noqa: BLE001
+            data, err = None, str(e)
+        self.db.x("""INSERT INTO updates(fw_id, ts, data, error) VALUES(?,?,?,?)
+                     ON CONFLICT(fw_id) DO UPDATE SET ts=excluded.ts, error=excluded.error,
+                     data=COALESCE(excluded.data, updates.data)""",
+                  (fw["id"], time.time(), json.dumps(data) if data else None, err))
+
+    def check_updates_all(self, fws):
+        if not self.updates_busy.acquire(blocking=False):
+            return False
+        try:
+            with cf.ThreadPoolExecutor(4) as ex:
+                list(ex.map(self.check_updates, fws))
+        finally:
+            self.updates_busy.release()
+        return True
 
     # ---- backups
     def backup(self, fw, reason):
@@ -483,7 +1012,7 @@ class Fleet:
         last = self.db.q("SELECT sha FROM backups WHERE fw_id=? ORDER BY ts DESC LIMIT 1", (fw["id"],))
         if last and last[0]["sha"] == sha:
             return {"ok": True, "skipped": "unchanged since last backup"}
-        d = os.path.join(self.backup_dir, re.sub(r"[^\w.-]", "_", fw["name"]))
+        d = os.path.join(self.backup_dir, safe_name(fw["name"]))
         os.makedirs(d, mode=0o700, exist_ok=True)
         path = os.path.join(d, time.strftime("%Y%m%d-%H%M%S-") + sha[:8] + ".xml")
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -491,13 +1020,101 @@ class Fleet:
             f.write(xml)
         self.db.x("INSERT INTO backups(fw_id, ts, sha, path, size, reason) VALUES(?,?,?,?,?,?)",
                   (fw["id"], time.time(), sha, path, len(xml), reason))
+        if last and reason != "after change":
+            self.check_drift(fw, xml)
+        threading.Thread(target=self.offsite, args=(path, safe_name(fw["name"])), daemon=True).start()
         return {"ok": True, "saved": os.path.basename(path)}
+
+    def check_drift(self, fw, xml):
+        """Config changed and pfleet didn't do it (pfleet takes its own 'after change' backup)."""
+        if self.settings.all()["alert_drift"] != "1":
+            return
+        m = REV_RE.search(xml)
+        descr = m.group(1).decode("utf-8", "replace").strip() if m else ""
+        if descr.startswith("pfleet:"):
+            return
+        self.alerts.event(fw["id"], label(fw), "drift",
+                          f"config changed outside pfleet: {descr[:200] or 'no description'}")
 
     def safe_backup(self, fw, reason):
         try:
             return self.backup(fw, reason)
         except Exception as e:  # noqa: BLE001
             return {"ok": False, "error": str(e)}
+
+    def offsite(self, path, sub, test=False):
+        s = self.settings.all()
+        target, rcpt = s["offsite_target"], s["offsite_age"]
+        if not target:
+            if test:
+                raise Invalid("set an off-site target first")
+            return
+        tmp = None
+        try:
+            src, fname = path, os.path.basename(path)
+            if rcpt:
+                age = shutil.which("age")
+                if not age:
+                    raise RuntimeError("'age' is not installed on the pfleet server")
+                fd, tmp = tempfile.mkstemp(suffix=".age", dir=self.backup_dir)
+                os.close(fd)
+                p = subprocess.run([age, "-r", rcpt, "-o", tmp, path], capture_output=True, timeout=60)
+                if p.returncode:
+                    raise RuntimeError("age: " + p.stderr.decode("utf-8", "replace").strip()[:200])
+                src, fname = tmp, fname + ".age"
+            if target.startswith("/"):
+                d = os.path.join(target, sub)
+                os.makedirs(d, exist_ok=True)
+                shutil.copyfile(src, os.path.join(d, fname))
+            else:
+                self.ssh.copy_out(src, target, sub, fname)
+            self.offsite_status = {"ts": time.time(), "ok": True, "error": ""}
+            self.alerts.update(0, "pfleet server", ("offsite",), {})
+        except Exception as e:  # noqa: BLE001
+            self.offsite_status = {"ts": time.time(), "ok": False, "error": str(e)[:300]}
+            self.alerts.update(0, "pfleet server", ("offsite",), {"offsite": (f"off-site backup copy failing: {e}"[:300], 0)})
+            if test:
+                raise
+        finally:
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+
+    def offsite_test(self):
+        fd, path = tempfile.mkstemp(prefix="pfleet-test-", suffix=".txt", dir=self.backup_dir)
+        with os.fdopen(fd, "w") as f:
+            f.write(f"pfleet off-site test {time.ctime()}\n")
+        try:
+            self.offsite(path, "_test", test=True)
+        finally:
+            os.unlink(path)
+
+    def prune(self):
+        """Keep everything newer than keep_all_days, then the newest backup of each month
+        for keep_monthly months. The newest backup of every firewall is always kept."""
+        keep_days, months = self.settings.num("keep_all_days"), self.settings.num("keep_monthly")
+        now, removed = time.time(), 0
+        for (fw_id,) in [(r["fw_id"],) for r in self.db.q("SELECT DISTINCT fw_id FROM backups")]:
+            rows = self.db.q("SELECT id, ts, path FROM backups WHERE fw_id=? ORDER BY ts DESC", (fw_id,))
+            keep, seen = {rows[0]["id"]}, set()
+            for r in rows:
+                if now - r["ts"] <= keep_days * 86400:
+                    keep.add(r["id"])
+                    continue
+                month = time.strftime("%Y-%m", time.localtime(r["ts"]))
+                if month not in seen and len(seen) < months:
+                    seen.add(month)
+                    keep.add(r["id"])
+            for r in rows:
+                if r["id"] in keep:
+                    continue
+                try:
+                    os.unlink(r["path"])
+                except FileNotFoundError:
+                    pass
+                self.db.x("DELETE FROM backups WHERE id=?", (r["id"],))
+                removed += 1
+        self.last_prune = {"ts": now, "removed": removed}
+        return removed
 
     def diff(self, backup_id):
         b = self.db.q("SELECT * FROM backups WHERE id=?", (backup_id,))
@@ -508,21 +1125,18 @@ class Fleet:
                          (b["fw_id"], b["ts"]))
         new = open(b["path"], encoding="utf-8", errors="replace").read().splitlines()
         if not prev:
-            return {"diff": "", "note": "first backup of this firewall - nothing to compare with"}
+            return {"diff": "", "note": "oldest backup kept for this firewall - nothing to compare with"}
         old = open(prev[0]["path"], encoding="utf-8", errors="replace").read().splitlines()
         d = difflib.unified_diff(old, new, os.path.basename(prev[0]["path"]), os.path.basename(b["path"]),
                                  n=3, lineterm="")
         return {"diff": "\n".join(d)}
 
     # ---- changes
-    def push(self, kind, params, target_ids, dry):
-        payload, summary = validate_change(kind, params)
-        if not target_ids:
-            raise Invalid("pick at least one firewall")
-        fws = [self.get(int(i)) for i in target_ids]
-
-        def one(fw):
-            r = {"fw": fw["name"], "fw_id": fw["id"]}
+    def execute(self, ops, dry):
+        """ops = [(fw, kind, payload)]. Back up before and after every real change."""
+        def one(op):
+            fw, kind, payload = op
+            r = {"fw": fw["name"], "fw_id": fw["id"], "kind": kind}
             try:
                 if not dry:
                     b = self.backup(fw, "before change")  # never change a box we couldn't back up
@@ -537,11 +1151,68 @@ class Fleet:
 
         lock = self.push_lock if not dry else threading.Lock()
         with lock, cf.ThreadPoolExecutor(8) as ex:
-            results = list(ex.map(one, fws))
+            return list(ex.map(one, ops))
+
+    def push(self, kind, params, target_ids, dry):
+        payload, summary = validate_change(kind, params)
+        if not target_ids:
+            raise Invalid("pick at least one firewall")
+        fws = [self.get(int(i)) for i in target_ids]
+        results = self.execute([(fw, kind, payload) for fw in fws], dry)
         if not dry:
             self.db.x("INSERT INTO changes(ts, kind, summary, params, results) VALUES(?,?,?,?,?)",
                       (time.time(), kind, summary, json.dumps(payload), json.dumps(results)))
         return {"summary": summary, "dry": dry, "results": results}
+
+    def undo_plan(self, change_id):
+        rows = self.db.q("SELECT * FROM changes WHERE id=?", (change_id,))
+        if not rows:
+            raise Invalid("no such change")
+        ch = rows[0]
+        if ch["kind"] == "undo":
+            raise Invalid("an undo can't be undone - make the change again instead")
+        if ch.get("undone"):
+            raise Invalid("this change was already undone")
+        p, ops, skipped = json.loads(ch["params"]), [], []
+        for r in json.loads(ch["results"]):
+            if not (r.get("ok") and r.get("applied")):
+                continue
+            try:
+                fw = self.get(r["fw_id"])
+            except Invalid:
+                skipped.append(f"{r['fw']}: firewall was removed from pfleet")
+                continue
+            b = r.get("before") or {}
+            if ch["kind"] == "alias" and r.get("action") == "create":
+                ops.append((fw, "alias_delete", {"name": p["name"], "expect": p["entries"]}))
+            elif ch["kind"] == "alias" and r.get("action") == "update":
+                ops.append((fw, "alias", {"name": p["name"], "type": b["type"], "entries": b["entries"],
+                                          "descr": b.get("descr", p.get("descr", "")), "expect": p["entries"]}))
+            elif ch["kind"] == "rule":
+                ops.append((fw, "rule_delete", {"interface": p["interface"], "descr": p["descr"],
+                                                "tracker": r.get("tracker", "")}))
+            elif ch["kind"] == "alias_delete" and b:
+                ops.append((fw, "alias", {"name": p["name"], "type": b["type"], "entries": b["entries"],
+                                          "descr": b.get("descr", ""), "create_only": True}))
+            elif ch["kind"] == "rule_delete" and r.get("rule"):
+                ops.append((fw, "rule_restore", {"interface": p["interface"], "rule": r["rule"],
+                                                 "pos": int(r.get("pos") or 0)}))
+            else:
+                skipped.append(f"{r['fw']}: nothing recorded to undo with")
+        if not ops:
+            raise Invalid("nothing to undo" + (": " + "; ".join(skipped) if skipped else ""))
+        return ch, ops, skipped
+
+    def undo(self, change_id, dry):
+        ch, ops, skipped = self.undo_plan(change_id)
+        results = self.execute(ops, dry)
+        summary = "undo: " + ch["summary"]
+        if not dry:
+            self.db.x("INSERT INTO changes(ts, kind, summary, params, results) VALUES(?,?,?,?,?)",
+                      (time.time(), "undo", summary, json.dumps({"of": change_id}), json.dumps(results)))
+            if all(r.get("ok") for r in results):
+                self.db.x("UPDATE changes SET undone=? WHERE id=?", (time.time(), change_id))
+        return {"summary": summary, "dry": dry, "results": results, "skipped": skipped}
 
     # ---- background
     def scheduler(self):
@@ -553,8 +1224,23 @@ class Fleet:
                     list(ex.map(self.poll, fws))
                 if time.time() - last_backup > self.backup_h * 3600:
                     with cf.ThreadPoolExecutor(4) as ex:
-                        list(ex.map(lambda f: self.safe_backup(f, "scheduled"), fws))
+                        res = list(ex.map(lambda f: self.safe_backup(f, "scheduled"), fws))
                     last_backup = time.time()
+                    up = {r["fw_id"] for r in self.db.q("SELECT fw_id FROM health WHERE ok=1")}
+                    for fw, r in zip(fws, res):
+                        # only flag backup failures on boxes that answer health checks (down is its own alert)
+                        bad = not r.get("ok") and fw["id"] in up
+                        self.alerts.update(fw["id"], label(fw), ("backup",),
+                                           {"backup": (f"scheduled backup failed: {r.get('error')}"[:300], 0)} if bad else {})
+                stale = {r["fw_id"] for r in self.db.q("SELECT fw_id FROM updates WHERE ts > ?", (time.time() - 12 * 3600,))}
+                todo = [f for f in fws if f["id"] not in stale]
+                if todo and not self.updates_busy.locked():
+                    threading.Thread(target=self.check_updates_all, args=(todo,), daemon=True).start()
+            if time.time() - self.last_prune["ts"] > 86400:
+                try:
+                    self.prune()
+                except Exception as e:  # noqa: BLE001
+                    print("[prune]", e)
             time.sleep(self.poll_s)
 
 
@@ -569,7 +1255,7 @@ def parse_filterlog(line):
         return None
     f = m.group(1).split(",")
     try:
-        ev = {"ts": time.time(), "rule": f[0], "iface": f[4], "action": f[6], "dir": f[7]}
+        ev = {"ts": time.time(), "rule": f[0], "tracker": f[3], "iface": f[4], "action": f[6], "dir": f[7]}
         if f[8] == "4":
             proto, src, dst, rest = f[16].lower(), f[18], f[19], f[20:]
         else:
@@ -614,9 +1300,97 @@ class LogStats:
                 "per_fw": self.per_fw.most_common(20), "recent": list(self.recent)[-150:][::-1]}
 
 
+class LogStore:
+    """Firewall log history in its own SQLite file (WAL), written in batches by one thread."""
+    COLS = ("ts", "fw", "action", "dir", "iface", "proto", "src", "sport", "dst", "dport", "rule", "tracker")
+
+    def __init__(self, path, settings):
+        self.path, self.settings = path, settings
+        self.c = sqlite3.connect(path, check_same_thread=False)
+        self.c.row_factory = sqlite3.Row
+        self.lock = threading.Lock()
+        with self.lock:
+            self.c.execute("PRAGMA journal_mode=WAL")
+            self.c.execute("PRAGMA synchronous=NORMAL")
+            self.c.executescript(f"""CREATE TABLE IF NOT EXISTS logs({', '.join(c + (' REAL' if c == 'ts' else ' TEXT') for c in self.COLS)});
+                CREATE INDEX IF NOT EXISTS logs_ts ON logs(ts);
+                CREATE INDEX IF NOT EXISTS logs_src ON logs(src);
+                CREATE INDEX IF NOT EXISTS logs_dst ON logs(dst);""")
+            self.c.commit()
+        self.q = queue.Queue(maxsize=200000)
+        self.dropped = 0
+
+    def add(self, ev):
+        s = self.settings.all()
+        if s["log_days"] == "0" or (ev["action"] == "pass" and s["log_pass"] != "1"):
+            return
+        try:
+            self.q.put_nowait(tuple(ev.get(c, "") for c in self.COLS))
+        except queue.Full:
+            self.dropped += 1
+
+    def writer(self):
+        last_prune = 0
+        while True:
+            batch = []
+            try:
+                batch.append(self.q.get(timeout=30))
+                time.sleep(0.5)
+                while len(batch) < 20000:
+                    batch.append(self.q.get_nowait())
+            except queue.Empty:
+                pass
+            if batch:
+                with self.lock:
+                    self.c.executemany(f"INSERT INTO logs VALUES({','.join('?' * len(self.COLS))})", batch)
+                    self.c.commit()
+            if time.time() - last_prune > 3600:
+                last_prune = time.time()
+                cutoff = time.time() - self.settings.num("log_days") * 86400
+                with self.lock:
+                    self.c.execute("DELETE FROM logs WHERE ts < ?", (cutoff,))
+                    self.c.commit()
+
+    def search(self, fw="", ip="", port="", action="", since=None, until=None, limit=500):
+        where, args = [], []
+        if fw:
+            where.append("fw = ?")
+            args.append(fw)
+        if ip:
+            if "*" in ip:
+                where.append("(src LIKE ? OR dst LIKE ?)")
+                args += [ip.replace("*", "%")] * 2
+            else:
+                where.append("(src = ? OR dst = ?)")
+                args += [ip, ip]
+        if port:
+            where.append("(dport = ? OR sport = ?)")
+            args += [port, port]
+        if action == "block":
+            where.append("action IN ('block', 'reject')")
+        elif action == "pass":
+            where.append("action = 'pass'")
+        if since:
+            where.append("ts >= ?")
+            args.append(since)
+        if until:
+            where.append("ts <= ?")
+            args.append(until)
+        sql = "SELECT * FROM logs" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY ts DESC LIMIT ?"
+        with self.lock:
+            return [dict(r) for r in self.c.execute(sql, args + [limit]).fetchall()]
+
+    def info(self):
+        with self.lock:
+            oldest = self.c.execute("SELECT MIN(ts) FROM logs").fetchone()[0]
+        size = sum(os.path.getsize(self.path + x) for x in ("", "-wal") if os.path.exists(self.path + x))
+        return {"oldest": oldest, "bytes": size, "dropped": self.dropped, "queued": self.q.qsize()}
+
+
 class LogHub:
-    def __init__(self, fleet):
+    def __init__(self, fleet, store=None):
         self.fleet = fleet
+        self.store = store
         self.lock = threading.Lock()
         self.stats = collections.defaultdict(LogStats)
         self.ipmap, self.ipmap_ts = {}, 0
@@ -640,6 +1414,8 @@ class LogHub:
         with self.lock:
             self.stats["*"].add(ev)
             self.stats[fw_name].add(ev)
+        if self.store:
+            self.store.add(ev)
 
     def snapshot(self, fw):
         with self.lock:
@@ -737,7 +1513,7 @@ p{color:#f0544f;margin:0 0 10px}</style></head><body><form method="post" action=
 <input type="password" name="password" placeholder="Password" autofocus required><button>Sign in</button></form></body></html>"""
 
 
-def make_handler(fleet, hub, auth, ssh, secure, demo):
+def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier, store):
     page = load_page("pfleet_ui.html")
 
     class H(BaseHTTPRequestHandler):
@@ -798,7 +1574,52 @@ def make_handler(fleet, hub, auth, ssh, secure, demo):
                             h["data"] = json.loads(h["data"]) if h["data"] else None
                         fw.update(health=h or None, last_backup=b[0]["ts"] if b else None)
                         out.append(fw)
-                    return self.send(200, {"firewalls": out, "poll": fleet.poll_s, "demo": demo, "version": VERSION})
+                    return self.send(200, {"firewalls": out, "poll": fleet.poll_s, "demo": demo, "version": VERSION,
+                                           "alerts": alerts.listing()["active"]})
+                if u.path == "/api/alerts":
+                    return self.send(200, alerts.listing())
+                if u.path == "/api/maint":
+                    certs, ups, now = [], [], time.time()
+                    muted = settings.cert_ignored()
+                    for fw in fleet.firewalls():
+                        h = fleet.db.q("SELECT data FROM health WHERE fw_id=?", (fw["id"],))
+                        d = json.loads(h[0]["data"]) if h and h[0]["data"] else {}
+                        for c in d.get("certs") or []:
+                            certs.append(dict(c, fw=fw["name"], client=fw["client"], fw_id=fw["id"],
+                                              days=round((c["expires"] - now) / 86400, 1) if c.get("expires") else None,
+                                              muted=f"{fw['id']}:{c.get('refid')}" in muted))
+                        up = fleet.db.q("SELECT * FROM updates WHERE fw_id=?", (fw["id"],))
+                        up = up[0] if up else {"ts": None, "data": None, "error": None}
+                        ups.append({"fw": fw["name"], "client": fw["client"], "fw_id": fw["id"],
+                                    "version": d.get("version"), "ts": up["ts"], "error": up["error"],
+                                    "data": json.loads(up["data"]) if up["data"] else None})
+                    certs.sort(key=lambda c: c["days"] if c["days"] is not None else 1e9)
+                    return self.send(200, {"certs": certs, "updates": ups, "cert_days": settings.num("cert_days"),
+                                           "checking": fleet.updates_busy.locked()})
+                if u.path == "/api/settings":
+                    return self.send(200, {"settings": settings.public(), "status": {
+                        "alert_last_error": notifier.last_error, "alert_last_ok": notifier.last_ok,
+                        "offsite": fleet.offsite_status, "age_installed": bool(shutil.which("age")),
+                        "prune": fleet.last_prune, "logs": store.info()}})
+                if u.path == "/api/logs/search":
+                    ip, port = qs.get("ip", "").strip(), qs.get("port", "").strip()
+                    if ip and not re.match(r"^[0-9A-Fa-f:.*]{1,45}$", ip):
+                        raise Invalid("IP: digits, dots/colons, and * as a wildcard (e.g. 203.0.113.*)")
+                    if port and not (port.isdigit() and 0 < int(port) <= 65535):
+                        raise Invalid("port must be a number")
+                    num = lambda k: float(qs[k]) if qs.get(k) else None  # noqa: E731
+                    rows = store.search(clean_text(qs.get("fw"), 64), ip, port, qs.get("action", ""),
+                                        num("since"), num("until"), 5000 if qs.get("format") == "csv" else 500)
+                    if qs.get("format") == "csv":
+                        buf = io.StringIO()
+                        w = csv.writer(buf)
+                        w.writerow(LogStore.COLS)
+                        for r in rows:
+                            r["ts"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"]))
+                            w.writerow([r[c] for c in LogStore.COLS])
+                        return self.send(200, buf.getvalue(), "text/csv; charset=utf-8",
+                                         [("Content-Disposition", 'attachment; filename="pfleet-logs.csv"')])
+                    return self.send(200, {"rows": rows, "limited": len(rows) >= 500})
                 if u.path == "/api/backups":
                     return self.send(200, fleet.db.q(
                         "SELECT id, fw_id, ts, sha, size, reason FROM backups WHERE fw_id=? ORDER BY ts DESC LIMIT 200",
@@ -873,7 +1694,7 @@ def make_handler(fleet, hub, auth, ssh, secure, demo):
                 if u.path == "/api/firewalls/delete":
                     fid = int(p["id"])
                     fleet.db.x("DELETE FROM firewalls WHERE id=?", (fid,))
-                    fleet.db.x("DELETE FROM health WHERE fw_id=?", (fid,))
+                    fleet.forget(fid)
                     return self.send(200, {"ok": True, "note": "backup files kept on disk"})
                 if u.path == "/api/poll":
                     ok = fleet.poll(fleet.get(int(p["id"])))
@@ -883,6 +1704,38 @@ def make_handler(fleet, hub, auth, ssh, secure, demo):
                 if u.path == "/api/push":
                     return self.send(200, fleet.push(p.get("kind"), p.get("params") or {},
                                                      p.get("targets") or [], bool(p.get("dry", True))))
+                if u.path == "/api/undo":
+                    return self.send(200, fleet.undo(int(p.get("id") or 0), bool(p.get("dry", True))))
+                if u.path == "/api/settings":
+                    settings.set_many(validate_settings(p))
+                    return self.send(200, {"ok": True})
+                if u.path == "/api/alerts/test":
+                    if not notifier.configured():
+                        raise Invalid("set an alert email + SMTP server, or a webhook URL, and save first")
+                    errs = notifier.deliver("[pfleet] test alert", "This is a test alert from pfleet. If you can read it, alerts work.\n")
+                    return self.send(200, {"ok": not errs, "error": "; ".join(errs)})
+                if u.path == "/api/offsite/test":
+                    try:
+                        fleet.offsite_test()
+                    except Invalid:
+                        raise
+                    except Exception as e:  # noqa: BLE001
+                        return self.send(200, {"ok": False, "error": str(e)})
+                    return self.send(200, {"ok": True})
+                if u.path == "/api/certs/mute":
+                    key = f"{int(p['fw_id'])}:{clean_text(p.get('refid'), 64)}"
+                    ign = settings.cert_ignored()
+                    (ign.add if p.get("mute") else ign.discard)(key)
+                    settings.set_many({"cert_ignore": json.dumps(sorted(ign))})
+                    return self.send(200, {"ok": True})
+                if u.path == "/api/updates/check":
+                    fws = [fleet.get(int(p["id"]))] if p.get("id") else fleet.firewalls()
+                    if fleet.updates_busy.locked():
+                        raise Invalid("an update check is already running")
+                    threading.Thread(target=fleet.check_updates_all, args=(fws,), daemon=True).start()
+                    return self.send(200, {"ok": True})
+                if u.path == "/api/prune":
+                    return self.send(200, {"ok": True, "removed": fleet.prune()})
                 return self.send(404, {"error": "not found"})
             except Invalid as e:
                 return self.send(400, {"error": str(e)})
@@ -917,8 +1770,8 @@ def main():
 
     if a.set_password:
         pw = getpass.getpass("New pfleet password: ")
-        if len(pw) < 10:
-            sys.exit("use at least 10 characters")
+        if not pw:
+            sys.exit("password can't be empty")
         if pw != getpass.getpass("Again: "):
             sys.exit("passwords differ")
         auth.set_password(pw)
@@ -929,22 +1782,28 @@ def main():
         sys.exit("No password yet. Run:  python3 pfleet.py --set-password")
 
     db = DB(os.path.join(a.data, "pfleet.db"))
+    settings = Settings(db)
+    notifier = Notifier(settings)
+    alerts = Alerts(db, notifier)
     ssh = DemoSSH() if a.demo else SSH(a.data)
-    fleet = Fleet(db, ssh, a.data, a.poll if not a.demo else 15, a.backup_hours)
+    fleet = Fleet(db, ssh, a.data, a.poll if not a.demo else 15, a.backup_hours, settings, alerts)
     if a.demo and not fleet.firewalls():
         for name, client, host in [("acme-hq", "Acme Dental", "10.10.0.1"), ("acme-branch2", "Acme Dental", "10.20.0.1"),
                                    ("bolt-main", "Bolt Logistics", "172.16.5.1"), ("bolt-warehouse-down", "Bolt Logistics", "172.16.9.1"),
                                    ("cedar-office", "Cedar Law", "192.168.50.1")]:
             db.x("INSERT INTO firewalls(name, client, host, port, user, created) VALUES(?,?,?,22,'admin',?)",
                  (name, client, host, time.time()))
-    hub = LogHub(fleet)
+    store = LogStore(os.path.join(a.data, "logs.db"), settings)
+    hub = LogHub(fleet, store)
 
     threading.Thread(target=fleet.scheduler, daemon=True).start()
+    threading.Thread(target=store.writer, daemon=True).start()
     threading.Thread(target=hub.demo if a.demo else hub.listen,
                      args=() if a.demo else ("0.0.0.0", a.syslog_port), daemon=True).start()
 
     secure = bool(a.tls_cert and a.tls_key)
-    srv = ThreadingHTTPServer((a.web_host, a.web_port), make_handler(fleet, hub, auth, ssh, secure, a.demo))
+    srv = ThreadingHTTPServer((a.web_host, a.web_port), make_handler(fleet, hub, auth, ssh, secure, a.demo,
+                                                                    settings, alerts, notifier, store))
     if secure:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
