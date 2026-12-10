@@ -1,0 +1,13 @@
+# runtime data: SSH keys, config backups, auth, TLS keys, database
+pfleet-data/
+
+# safety net in case --data points somewhere inside the repo
+*.db
+*.key
+*.pem
+id_ed25519*
+auth.json
+
+__pycache__/
+*.pyc
+.DS_Store
