@@ -4,10 +4,10 @@ One Python program that runs on a Linux server and manages your pfSense firewall
 
 - **Fleet**: health of every firewall (version, CPU, memory, disk, uptime, gateways), grouped by client.
 - **Alerts**: email and/or webhook (Slack, Mattermost, Discord, ntfy) when a firewall stops answering, a gateway goes down, disk fills up, a certificate is about to expire, a scheduled backup fails, or a config is changed outside pfleet. A second message is sent when the problem clears.
-- **Maintenance**: certificate expiry across the fleet (webGUI, CAs, VPN certs), plus pending pfSense and package updates, checked every 12 hours.
+- **Maintenance**: certificate expiry across the fleet (webGUI, CAs, VPN certs), plus pending pfSense and package updates, checked every 12 hours. Also lists what to deal with on each firewall before moving to pfSense 26.10, and can probe a firewall's Nexus API.
 - **Certificates**: gets pfleet's own HTTPS certificate signed by an internal CA (one of your firewalls' CAs, or any other CA through a CSR) and installs it without a restart. Also issues certificates for appliances (NAS, printers, switches, iDRAC/iLO…) from a firewall's internal CA. Either pfleet generates the key and CSR, or you paste a CSR the appliance made. Download PEM files, the CA chain, or a password-protected `.pfx`.
 - **Backups**: pulls `config.xml` every 6 hours and saves a copy only when the config has changed. Shows what changed between copies. Old backups are pruned on a retention policy, and each new backup can be copied off-site, encrypted with [age](https://age-encryption.org).
-- **Changes**: creates, updates and deletes aliases and firewall rules on many firewalls at once. A preview shows what each firewall would do before anything changes. Each firewall is backed up before the change and again after it. Any applied change can be undone from the history.
+- **Changes**: creates, updates and deletes aliases and firewall rules on many firewalls at once. A preview shows what each firewall would do before anything changes. The change is tried on one firewall first, and a firewall that pfleet can no longer reach puts its old rules back by itself. Each firewall is backed up before the change and again after it. Any applied change can be undone from the history.
 - **Logs**: every firewall sends its firewall log here. A live view, plus a searchable history (by firewall, IP, port, action and time) kept for 14 days by default, with CSV export.
 
 Needs Python 3.8+ and the `ssh` command on the server, plus pfSense Plus 23.01+ or CE 2.7+ on the firewalls. For encrypted off-site copies, install `age` on the server (`apt install age`).
@@ -17,7 +17,7 @@ Needs Python 3.8+ and the `ssh` command on the server, plus pfSense Plus 23.01+ 
 ```
 python3 pfleet.py --demo --web-port 8443
 ```
-Open `http://server:8443` and sign in with the password `demo`.
+Open `http://server:8443` and sign in with the password `demo`. To watch a rollback, push a rule with "lockout" in its description.
 
 ## Real setup
 
@@ -68,7 +68,7 @@ journalctl -u pfleet -f
 | `--backup-hours` | 6 | hours between scheduled backups |
 | `--data` | `./pfleet-data` | database, SSH key, backups, log history |
 
-Everything else (alert delivery, thresholds, backup retention, off-site target, log retention) is set in the web UI under **Settings**.
+Everything else (alert delivery, thresholds, rollback timer, backup retention, off-site target, log retention) is set in the web UI under **Settings**.
 
 ## Alerts
 
@@ -119,6 +119,43 @@ On **Certificates**, pick a firewall and one of its internal CAs (created in **S
 - Only let the web UI be reached over your VPN or management network. Use the TLS flags.
 - On each firewall, allow SSH only from this server's IP.
 
+## Safe changes
+
+Both are on by default and set under **Settings → Safe changes**. They apply to alias and rule changes, including deletes and undo.
+
+**Rollback timer** (90 seconds by default; 30–180, or 0 for off)
+
+1. Before saving a change, the firewall starts a timer and keeps a copy of its current aliases and rules. If the timer can't start, nothing is changed.
+2. The change is saved and the ruleset reloaded.
+3. pfleet opens a new SSH connection, checks that pfSense accepts the ruleset, and cancels the timer.
+4. If that doesn't happen in time, the firewall puts the old rules back itself. Change history shows what happened.
+
+**Try each change on one firewall first**: you pick which one after the preview. The others follow only once that one is confirmed. If a firewall has to roll back or can't be reached after its change, pfleet stops and marks the rest "not attempted".
+
+Limits:
+
+- It proves that *pfleet* can still get in, not that users' traffic still flows. Check that yourself on the first firewall.
+- Connections that are already open, such as an established VPN tunnel pfleet uses, can survive a rule that would block them from reconnecting.
+- If the firewall reboots before the change is confirmed, the timer is lost and the change stays.
+- Rolling back replaces the lists the change touched. An edit someone else makes to the same list during that time is dropped too; it stays in the firewall's Config History.
+- Timer files live in `/var/db/pfleet` on the firewall, readable by root only, and are cleaned up by later changes.
+
+## Upgrade readiness
+
+**Maintenance → Readiness for pfSense 26.10** is filled in by the update check (**Check all now** refreshes it). It is based on Netgate's [26.10 release notes](https://docs.netgate.com/pfsense/en/latest/releases/26-10.html).
+
+| | Flags |
+|---|---|
+| Fix first | IKEv1 tunnels, IPv6 over IPv4 Tunneling, under 2 GB free, or something pfleet needs is missing |
+| Plan | DHCP on the deprecated ISC backend, IPsec tunnels set to IKE "Auto" |
+| Note | the firewall runs a pre-release version |
+
+It lists installed packages but can't tell whether they work on a newer release.
+
+### pfSense Nexus
+
+Netgate is replacing the PHP web GUI with Nexus. pfleet still manages firewalls by running PHP over SSH, whether Nexus is on or not. **Probe** makes read-only calls to the Nexus API over its local socket on the firewall. It shows which calls work and the field names they return, not the values. Use it to see whether a firewall is ready for a future Nexus-based version of pfleet.
+
 ## Restoring a backup
 
 Download it from **Backups**. Then on the firewall, go to **Diagnostics → Backup & Restore → Restore**.
@@ -128,6 +165,7 @@ Download it from **Backups**. Then on the firewall, go to **Diagnostics → Back
 - **Alias**: creates the alias, or replaces its entries if it already exists. If nothing differs, the firewall is left alone. The alias type must match the existing one.
 - **Rule**: added at the top of that interface's rules. pfleet recognises its own rules by their description, so pushing the same rule twice does nothing. If the rule refers to an alias, push the alias first.
 - If a firewall can't be backed up, pfleet makes no change to it.
+- See [Safe changes](#safe-changes) for the rollback timer and the one-firewall-first rollout.
 - **Delete alias**: refused on any firewall where a rule, NAT entry or another alias still uses it.
 - **Delete rule**: matched by interface and exact description. Floating rules are never touched. If two rules match, that firewall is skipped.
 - **Undo** applies the reverse change; it doesn't restore a whole config.xml, so other edits made since are kept. It refuses if the alias was changed again after pfleet set it. A deleted rule is put back exactly as it was, at its old position. An undo can't itself be undone.

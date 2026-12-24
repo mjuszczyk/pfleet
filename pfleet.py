@@ -7,12 +7,15 @@ Talks to each firewall over SSH (key auth, nothing to install on the boxes).
   * Config backups     - pulls config.xml on a schedule, keeps every changed version, diffs
   * Push changes       - create/update aliases and add firewall rules on many boxes at once,
                          with a dry-run preview and an automatic backup before every change
+  * Safe changes       - tries one firewall first; each firewall puts its own rules back unless
+                         pfleet reconnects and confirms the change
   * Undo / delete      - undo any applied change; delete aliases and rules
   * Central logs       - every box sends filterlog via remote syslog; live view plus
                          searchable history in SQLite with a retention period
   * Alerts             - email / webhook when a box is down, a gateway is down, disk is full,
                          a certificate is expiring, a backup fails or config changes outside pfleet
   * Maintenance        - certificate expiry and pending pfSense / package updates across the fleet
+  * Upgrade readiness  - flags settings to deal with before the next pfSense release
   * Certificates       - issue appliance certificates from a firewall's internal CA (new key or pasted CSR)
   * Retention/off-site - prunes old backups; optional age-encrypted copy to a dir or ssh host
 
@@ -56,7 +59,7 @@ from email.message import EmailMessage
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-VERSION = "0.3"
+VERSION = "0.4"
 
 # ============================================================== validation ==
 
@@ -300,6 +303,8 @@ DEFAULTS = {
     "webhook_url": "", "webhook_format": "json",
     "alert_after_min": "3", "disk_pct": "90", "cert_days": "30", "alert_drift": "1",
     "cert_ignore": "[]",
+    # changes
+    "guard_sec": "90", "staged": "1",
     # backups
     "keep_all_days": "30", "keep_monthly": "12", "offsite_target": "", "offsite_age": "",
     # logs
@@ -308,7 +313,7 @@ DEFAULTS = {
 SECRET_KEYS = ("smtp_pass",)
 NUM_KEYS = {"smtp_port": (1, 65535), "alert_after_min": (1, 1440), "disk_pct": (50, 100),
             "cert_days": (1, 365), "keep_all_days": (1, 3650), "keep_monthly": (0, 600),
-            "log_days": (0, 3650)}
+            "log_days": (0, 3650), "guard_sec": (0, 180)}
 EMAIL_RE = re.compile(r"^[^@\s,;<>\"']+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$")
 OFFSITE_LOCAL_RE = re.compile(r"^/(?!.*\.\.)[\w./ -]{0,250}$")
 OFFSITE_SSH_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}@[A-Za-z0-9][A-Za-z0-9.\-]{0,252}:(?!.*\.\.)[\w./-]{1,250}$")
@@ -326,7 +331,9 @@ def validate_settings(p):
             lo, hi = NUM_KEYS[k]
             if not v.isdigit() or not lo <= int(v) <= hi:
                 raise Invalid(f"{k.replace('_', ' ')} must be a number from {lo} to {hi}")
-        elif k in ("alert_drift", "log_pass"):
+            if k == "guard_sec" and 0 < int(v) < 30:
+                raise Invalid("rollback timer must be 0 (off) or 30 to 180 seconds")
+        elif k in ("alert_drift", "log_pass", "staged"):
             v = "1" if v in ("1", "true", "True", "on") else "0"
         elif k == "smtp_security" and v not in ("starttls", "ssl", "none"):
             raise Invalid("SMTP security must be starttls, ssl or none")
@@ -410,8 +417,87 @@ function need_writable() {
   $f = '/cf/conf/config.xml';
   if (!is_writable($f)) out(['ok'=>false, 'error'=>"cannot write $f as SSH user '" . trim(exec('/usr/bin/id -un')) . "' - use admin or a sudo user (see Settings), or check disk space / read-only filesystem"]);
 }
+"""
+
+# Rollback timer ("guard"). Before a rule or alias change is saved, the firewall starts a detached
+# process holding the old sections. Unless pfleet reconnects and confirms in time, it puts them back.
+# Runs entirely on the firewall, so it works when the change has cut pfleet off.
+# <id>.pending is claimed with rename(), so confirm and rollback can never both win.
+PHP_GUARD = r"""
+define('PFG', '/var/db/pfleet');
+function guard_sections() {
+  $o = [];
+  foreach (['aliases/alias', 'filter/rule', 'filter/separator'] as $p) $o[$p] = config_get_path($p);
+  return $o;
+}
+$GUARD = $P['guard'] ?? null;
+if ($GUARD) {
+  if (!preg_match('/^[0-9a-f]{16}$/', $GUARD['id'])) out(['ok'=>false, 'error'=>'bad guard id']);
+  $GUARD['before'] = guard_sections();
+}
+$ROLLBACK = <<<'ROLLBACK'
+<?php
+error_reporting(E_ERROR); set_time_limit(0);
+$b = '@BASE@'; $sec = @SEC@; $armed = time();
+touch("$b.armed");
+while (true) {
+  sleep(1); clearstatcache();
+  if (!file_exists("$b.pending")) exit;
+  $t = file_exists("$b.after") ? filemtime("$b.after") : 0;
+  if (file_exists("$b.now") && ($t || time() - $armed > 30)) break;
+  if (time() >= ($t ? $t + $sec : $armed + $sec + 120)) break;
+}
+if (!@rename("$b.pending", "$b.rolling")) exit;
+require_once("config.inc"); require_once("util.inc"); require_once("filter.inc");
+$old = unserialize(file_get_contents("$b.rolling"), ['allowed_classes'=>false]);
+$new = file_exists("$b.after") ? unserialize(file_get_contents("$b.after"), ['allowed_classes'=>false]) : null;
+$note = '';
+foreach ((array)$old as $p => $v) {
+  if (is_array($new) && $new[$p] === $v) continue;
+  if (is_array($new) && config_get_path($p) !== $new[$p]) $note = 'another edit made in the meantime was dropped too (see Config History)';
+  if ($v === null) config_del_path($p); else config_set_path($p, $v);
+}
+$w = is_array($old) ? write_config('pfleet: rolled back unconfirmed change') : false;
+if ($w !== false && $w !== -1) exec('/etc/rc.filter_configure_sync');
+file_put_contents("$b.result", json_encode(['state'=>($w !== false && $w !== -1) ? 'rolled_back' : 'failed', 'note'=>$note]));
+foreach (['rolling', 'after', 'armed', 'now', 'php'] as $x) @unlink("$b.$x");
+ROLLBACK;
+function guard_arm() {
+  global $GUARD, $ROLLBACK;
+  if (!$GUARD) return;
+  $no = function($why) { out(['ok'=>false, 'error'=>"$why - no change made"]); };
+  if (!is_dir(PFG)) @mkdir(PFG, 0700, true);
+  if (!@chmod(PFG, 0700)) $no('cannot create ' . PFG . ' for the rollback timer');
+  foreach ((array)glob(PFG . '/*') as $f) {
+    $age = time() - filemtime($f);
+    if ($age < 900 && preg_match('/\.(pending|rolling)$/', $f)) $no('an earlier change here is still waiting to be confirmed or rolled back, try again in a few minutes');
+    if ($age > 86400) @unlink($f);
+  }
+  $b = PFG . '/' . $GUARD['id'];
+  umask(077);
+  $code = str_replace(['@BASE@', '@SEC@'], [$b, (string)(int)$GUARD['seconds']], $ROLLBACK);
+  if (!file_put_contents("$b.php", $code) || !file_put_contents("$b.pending", serialize($GUARD['before'])))
+    $no('cannot write the rollback timer files');
+  exec("/usr/sbin/daemon -f /usr/local/bin/php -q $b.php");
+  for ($i = 0; $i < 50 && !file_exists("$b.armed"); $i++) { usleep(100000); clearstatcache(); }
+  if (!file_exists("$b.armed")) { @unlink("$b.pending"); $no('the rollback timer did not start'); }
+}
 function save_or_fail($msg) {
-  if (write_config($msg) === -1) out(['ok'=>false, 'error'=>'write_config failed - change NOT saved or applied']);
+  global $GUARD;
+  guard_arm();
+  $w = write_config($msg);
+  if ($w === -1 || $w === false) {
+    if ($GUARD) @unlink(PFG . "/{$GUARD['id']}.pending");
+    out(['ok'=>false, 'error'=>'write_config failed - change NOT saved or applied']);
+  }
+}
+function apply_filter() {
+  global $GUARD;
+  if (!$GUARD) { filter_configure(); return; }
+  $b = PFG . '/' . $GUARD['id'];
+  $after = serialize(guard_sections());
+  exec('/etc/rc.filter_configure_sync');  // waits for the reload, so the check below tests the new rules
+  file_put_contents("$b.tmp", $after); rename("$b.tmp", "$b.after");  // starts the countdown
 }
 """
 
@@ -467,7 +553,73 @@ foreach ((array)$lines as $l) {
     $o['packages'][] = ['name'=>substr($m[1], 12), 'installed'=>$m[2], 'available'=>$m[3]];
   else $o['packages'][] = ['name'=>trim($l), 'installed'=>'', 'available'=>''];
 }
+$r = ['missing'=>[], 'ikev1'=>[], 'ike_auto'=>[], 'pkgs'=>[], 'dhcp_ifs'=>0];
+foreach (['config_get_path', 'config_set_path', 'config_del_path', 'write_config', 'filter_configure'] as $f)
+  if (!function_exists($f)) $r['missing'][] = $f;
+foreach (['/etc/rc.filter_configure_sync', '/usr/sbin/daemon'] as $f) if (!file_exists($f)) $r['missing'][] = $f;
+$r['dhcp'] = config_get_path('dhcpbackend') === 'kea' ? 'kea' : 'isc';  // same default as pfSense
+foreach (['dhcpd', 'dhcpdv6'] as $d)
+  foreach ((array)config_get_path($d, []) as $v) if (is_array($v) && isset($v['enable'])) $r['dhcp_ifs']++;
+foreach ((array)config_get_path('ipsec/phase1', []) as $p1) {
+  if (!is_array($p1) || isset($p1['disabled'])) continue;
+  $n = (string)(($p1['descr'] ?? '') ?: ($p1['remote-gateway'] ?? 'mobile clients'));
+  if (($p1['iketype'] ?? '') === 'ikev1') $r['ikev1'][] = $n;
+  if (($p1['iketype'] ?? '') === 'auto') $r['ike_auto'][] = $n;
+}
+$t = config_get_path('diag/ipv6nat');
+$r['ipv6nat'] = is_array($t) && isset($t['enable']);
+$r['nexus'] = file_exists('/var/run/pfnet-controller.sock');
+foreach ((array)config_get_path('installedpackages/package', []) as $p) if (is_array($p) && !empty($p['name'])) $r['pkgs'][] = (string)$p['name'];
+$r['free_mb'] = (int)(@disk_free_space('/') / 1048576);
+$o['ready'] = $r;
 out($o);
+"""
+
+# Read-only look at the Nexus API over its local socket. Reports status and field names, never values.
+PHP["nexus_probe"] = r"""
+$sock = '/var/run/pfnet-controller.sock';
+if (!file_exists($sock)) out(['ok'=>true, 'socket'=>false, 'calls'=>[]]);
+if (!function_exists('curl_init')) out(['ok'=>false, 'error'=>'PHP curl is missing on this firewall']);
+$calls = []; $match = null;
+foreach (['/system/status', '/system/gateways/status', '/system/config/dirty', '/aliases', '/firewall/rules/interface',
+          '/system/package/installed', '/system/certificates', '/mim/device/identity'] as $path) {
+  $c = curl_init('http://unix/api' . $path);
+  curl_setopt_array($c, [CURLOPT_UNIX_SOCKET_PATH=>$sock, CURLOPT_RETURNTRANSFER=>true, CURLOPT_CONNECTTIMEOUT=>5, CURLOPT_TIMEOUT=>10]);
+  $body = curl_exec($c); $j = is_string($body) ? json_decode($body, true) : null;
+  $e = ['path'=>$path, 'code'=>(int)curl_getinfo($c, CURLINFO_HTTP_CODE), 'ms'=>(int)(1000 * curl_getinfo($c, CURLINFO_TOTAL_TIME)),
+        'error'=>curl_error($c), 'json'=>is_array($j), 'fields'=>[]];
+  if (is_array($j)) $e['fields'] = array_slice(array_map('strval', array_keys(isset($j[0]) && is_array($j[0]) ? $j[0] : $j)), 0, 40);
+  if ($path === '/aliases' && $e['code'] === 200 && is_array($j)) {
+    $api = array_column((array)($j['aliases'] ?? []), 'name'); $cfg = array_column((array)config_get_path('aliases/alias', []), 'name');
+    sort($api); sort($cfg); $match = $api === $cfg;
+  }
+  $calls[] = $e;
+}
+out(['ok'=>true, 'socket'=>true, 'calls'=>$calls, 'aliases_match'=>$match]);
+"""
+
+PHP["guard_confirm"] = r"""
+$b = PFG . '/' . $P['id'];
+if (!preg_match('/^[0-9a-f]{16}$/', $P['id'])) out(['ok'=>false, 'error'=>'bad guard id']);
+if (file_exists("$b.confirmed")) out(['ok'=>true]);
+if (!file_exists("$b.pending")) out(['ok'=>false, 'error'=>'the rollback timer already ran']);
+if (file_exists('/tmp/rules.debug')) {
+  exec('/sbin/pfctl -nf /tmp/rules.debug 2>&1', $l, $rc);
+  if ($rc !== 0) { touch("$b.now"); out(['ok'=>false, 'error'=>'pfSense could not load the new ruleset: ' . substr(implode(' ', $l), 0, 200)]); }
+}
+if (!@rename("$b.pending", "$b.confirmed")) out(['ok'=>false, 'error'=>'the rollback timer already ran']);
+foreach (['after', 'armed', 'php'] as $x) @unlink("$b.$x");
+out(['ok'=>true]);
+"""
+
+# pfleet has given up on a change: say what happened to it, and roll back now rather than at the deadline.
+PHP["guard_abort"] = r"""
+$b = PFG . '/' . $P['id'];
+if (!preg_match('/^[0-9a-f]{16}$/', $P['id'])) out(['ok'=>false, 'error'=>'bad guard id']);
+if (file_exists("$b.result")) out(['ok'=>true] + (array)json_decode(file_get_contents("$b.result"), true));
+if (file_exists("$b.confirmed")) out(['ok'=>true, 'state'=>'confirmed']);
+if (file_exists("$b.pending")) { touch("$b.now"); out(['ok'=>true, 'state'=>'pending']); }
+out(['ok'=>true, 'state'=>file_exists("$b.rolling") ? 'pending' : 'none']);
 """
 
 PHP["alias"] = r"""
@@ -497,7 +649,7 @@ $entry = ['name'=>$P['name'], 'type'=>$P['type'], 'address'=>implode(' ', $P['en
 if ($idx === null) $aliases[] = $entry; else $aliases[$idx] = array_merge($aliases[$idx], $entry);
 config_set_path('aliases/alias', $aliases);
 save_or_fail("pfleet: $action alias {$P['name']}");
-filter_configure();
+apply_filter();
 out(['ok'=>true, 'action'=>$action, 'applied'=>true, 'before'=>$before, 'after'=>$after]);
 """
 
@@ -534,7 +686,7 @@ if (is_array($seps) && $seps) {
   config_set_path("filter/separator/$if", $seps);
 }
 save_or_fail("pfleet: add rule {$P['descr']}");
-filter_configure();
+apply_filter();
 out(['ok'=>true, 'action'=>'create', 'applied'=>true, 'tracker'=>(string)$tr, 'note'=>"added at the top of $if"]);
 """
 
@@ -566,7 +718,7 @@ if ($P['dry']) out(['ok'=>true, 'action'=>'delete', 'before'=>$before]);
 array_splice($aliases, $idx, 1);
 config_set_path('aliases/alias', $aliases);
 save_or_fail("pfleet: delete alias $n");
-filter_configure();
+apply_filter();
 out(['ok'=>true, 'action'=>'delete', 'applied'=>true, 'before'=>$before]);
 """
 
@@ -594,7 +746,7 @@ if (is_array($seps) && $seps) {
   config_set_path("filter/separator/$if", $seps);
 }
 save_or_fail("pfleet: delete rule {$P['descr']}");
-filter_configure();
+apply_filter();
 out(['ok'=>true, 'action'=>'delete', 'applied'=>true, 'rule'=>$removed, 'pos'=>$pos, 'note'=>"removed rule #" . ($pos + 1) . " on $if"]);
 """
 
@@ -625,7 +777,7 @@ if (is_array($seps) && $seps) {
   config_set_path("filter/separator/$if", $seps);
 }
 save_or_fail("pfleet: restore rule " . ($new['descr'] ?? ''));
-filter_configure();
+apply_filter();
 out(['ok'=>true, 'action'=>'create', 'applied'=>true, 'note'=>"put back at #" . ($pos + 1) . " on $if"]);
 """
 
@@ -729,6 +881,7 @@ class SSH:
             remote_cmd = "/usr/local/bin/sudo -n " + remote_cmd
         cmd = ["ssh", "-i", self.key, "-p", str(fw["port"] or 22),
                "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=8",
+               "-o", "ControlMaster=no", "-o", "ControlPath=none",  # confirming a change needs a new connection
                "-o", "ServerAliveInterval=10", "-o", "StrictHostKeyChecking=accept-new",
                "-o", f"UserKnownHostsFile={self.known}", "-o", "LogLevel=ERROR",
                "--", f'{fw["user"] or "admin"}@{fw["host"]}', remote_cmd]
@@ -739,7 +892,7 @@ class SSH:
         return p.returncode, p.stdout, p.stderr
 
     def call(self, fw, kind, payload, timeout=120):
-        script = PHP_HEAD % base64.b64encode(json.dumps(payload).encode()).decode() + PHP[kind]
+        script = PHP_HEAD % base64.b64encode(json.dumps(payload).encode()).decode() + PHP_GUARD + PHP[kind]
         rc, out, err = self.run(fw, "/usr/local/bin/php -q", stdin=script.encode(), timeout=timeout)
         text = out.decode("utf-8", "replace")
         if "@@PFLEET@@" not in text:
@@ -790,7 +943,7 @@ class DemoSSH:
         return self.state.setdefault(fw["name"], {
             "aliases": {"Mgmt_Hosts": ("host", ["10.0.0.5", "10.0.0.6"])},
             "rules": ["Default allow LAN to any"],
-            "ver": random.choice(["25.07.1-RELEASE", "25.07-RELEASE", "24.11-RELEASE"]),
+            "ver": random.choice(["26.07.2-RELEASE", "25.07.1-RELEASE", "2.8.1-RELEASE"]),
             "boot": time.time() - random.randint(3600, 90 * 86400),
             "certs": [{"refid": "gui1", "descr": "webConfigurator default", "kind": "cert",
                        "expires": int(time.time() + random.choice([9, 21, 140, 300]) * 86400), "gui": True},
@@ -802,6 +955,13 @@ class DemoSSH:
 
     def _reach(self, fw):
         time.sleep(random.uniform(0.1, 0.5))
+        with self.lock:
+            g = self._st(fw).get("guard")
+            if g and g["state"] == "pending" and time.time() >= g["until"]:
+                self._st(fw).update(aliases=dict(g["aliases"]), rules=list(g["rules"]))
+                g.update(state="rolled_back", locked=False)
+            if g and g["locked"]:
+                raise RuntimeError(f"ssh: connect to host {fw['host']} port 22: Operation timed out")
         if fw["name"].endswith("-down"):
             raise RuntimeError(f"ssh: connect to host {fw['host']} port 22: Connection timed out")
 
@@ -822,9 +982,37 @@ class DemoSSH:
         return "\n".join(lines).encode()
 
     def call(self, fw, kind, p, timeout=None):
+        """Any change whose name or description contains "lockout" cuts pfleet off until it is rolled back."""
         self._reach(fw)
         with self.lock:
             st = self._st(fw)
+            g = st.get("guard") or {"id": "", "state": "none"}
+            if kind == "guard_confirm":
+                if g["id"] != p["id"] or g["state"] not in ("pending", "confirmed"):
+                    return {"ok": False, "error": "the rollback timer already ran"}
+                g["state"] = "confirmed"
+                return {"ok": True}
+            if kind == "guard_abort":
+                if g["id"] == p["id"] and g["state"] == "pending":
+                    g["until"] = 0
+                return {"ok": True, "state": g["state"] if g["id"] == p["id"] else "none", "note": ""}
+            before = (dict(st["aliases"]), list(st["rules"]))
+        res = self._call(fw, kind, p)
+        if p.get("guard") and res.get("applied"):
+            bad = "lockout" in (p.get("descr", "") + p.get("name", "")).lower()
+            with self.lock:
+                st["guard"] = {"id": p["guard"]["id"], "state": "pending", "locked": bad, "aliases": before[0],
+                               "rules": before[1], "until": time.time() + (8 if bad else p["guard"]["seconds"])}
+        return res
+
+    def _call(self, fw, kind, p):
+        with self.lock:
+            st = self._st(fw)
+            if kind == "nexus_probe":
+                on = st["ver"].startswith("26.07")
+                return {"ok": True, "socket": on, "aliases_match": True if on else None, "calls": [
+                    {"path": x, "code": 200, "ms": 12, "error": "", "json": True, "fields": f} for x, f in (
+                        ("/system/status", ["prod", "host", "cpu", "up"]), ("/aliases", ["aliases", "system_aliases"]))] if on else []}
             if kind == "health":
                 gws = [{"name": "WAN_DHCP", "status": "online", "loss": "0.0%", "delay": f"{random.uniform(4, 20):.1f}ms"}]
                 if fw["name"].endswith("2"):
@@ -836,11 +1024,14 @@ class DemoSSH:
                         "gateways": gws, "ifaces": {"wan": "WAN", "lan": "LAN", "opt1": "GUEST"},
                         "aliases": len(st["aliases"]), "rules": len(st["rules"]), "certs": st["certs"]}
             if kind == "updates":
-                latest = "25.07.1"
+                latest = "2.8.1" if st["ver"].startswith("2.8") else "26.07.2"
                 cur = st["ver"].replace("-RELEASE", "")
                 pk = [{"name": "suricata", "installed": "7.0.6", "available": "7.0.8"}] if fw["name"].startswith("bolt") else []
                 return {"ok": True, "system": {"installed": cur, "available": latest, "update": cur != latest},
-                        "packages": pk}
+                        "packages": pk, "ready": {
+                            "missing": [], "dhcp": "kea" if cur == "26.07.2" else "isc", "dhcp_ifs": 2, "ike_auto": [],
+                            "ikev1": ["Branch tunnel"] if fw["name"].startswith("acme") else [], "ipv6nat": False,
+                            "nexus": cur == "26.07.2", "pkgs": ["suricata"] if pk else [], "free_mb": 21000}}
             if kind == "alias":
                 before = st["aliases"].get(p["name"])
                 b = {"type": before[0], "entries": before[1], "descr": ""} if before else None
@@ -1095,6 +1286,28 @@ class Alerts:
 
 # ================================================================== fleet ==
 
+def readiness(version, r):
+    """What to deal with before moving a firewall to pfSense 26.10+, from Netgate's 26.10 release notes.
+    r is the "ready" part of an update check. Returns [(level, text)]; level is fix, plan or info."""
+    out = []
+    if r.get("missing"):
+        out.append(("fix", "pfleet can't change this firewall: missing " + ", ".join(r["missing"])))
+    if r.get("ikev1"):
+        out.append(("fix", "IKEv1 tunnels (support ends within a year of 26.10): " + ", ".join(r["ikev1"][:5])
+                    + (" ..." if len(r["ikev1"]) > 5 else "") + " - move to IKEv2"))
+    if r.get("ipv6nat"):
+        out.append(("fix", "uses IPv6 over IPv4 Tunneling, an option removed in 26.10"))
+    if r.get("free_mb") and r["free_mb"] < 2048:
+        out.append(("fix", f"only {r['free_mb']} MB free on / - make room before upgrading"))
+    if r.get("ike_auto"):
+        out.append(("plan", "tunnels set to IKE 'Auto' may still be using IKEv1: " + ", ".join(r["ike_auto"][:5])))
+    if r.get("dhcp") == "isc" and r.get("dhcp_ifs"):
+        out.append(("plan", "DHCP runs on ISC, which is deprecated - an upgrade keeps it, but plan the move to Kea"))
+    if re.search(r"ALPHA|BETA|RC|DEVELOPMENT", version or ""):
+        out.append(("info", "runs a pre-release version"))
+    return out
+
+
 REV_RE = re.compile(rb"<revision>.*?<description>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</description>", re.S)
 
 
@@ -1213,7 +1426,7 @@ class Fleet:
             return
         m = REV_RE.search(xml)
         descr = m.group(1).decode("utf-8", "replace").strip() if m else ""
-        if descr.startswith("pfleet:"):
+        if re.match(r"(\S+( \([^)]*\))?: )?pfleet: ", descr):  # pfSense puts "(system): " in front
             return
         self.alerts.event(fw["id"], label(fw), "drift",
                           f"config changed outside pfleet: {descr[:200] or 'no description'}")
@@ -1315,31 +1528,99 @@ class Fleet:
 
     # ---- changes
     def execute(self, ops, dry):
-        """ops = [(fw, kind, payload)]. Back up before and after every real change."""
-        def one(op):
-            fw, kind, payload = op
-            r = {"fw": fw["name"], "fw_id": fw["id"], "kind": kind}
-            try:
-                if not dry:
-                    b = self.backup(fw, "before change")  # never change a box we couldn't back up
-                    r["backup"] = b.get("saved") or b.get("skipped")
-                res = self.ssh.call(fw, kind, dict(payload, dry=dry))
-                r.update(res)
-                if not dry and res.get("applied"):
-                    self.safe_backup(fw, "after change")
-            except Exception as e:  # noqa: BLE001
-                r.update(ok=False, error=str(e))
+        """ops = [(fw, kind, payload)]. Back up before and after every real change. With "try one first"
+        on, the first firewall that takes the change must be confirmed before the rest are touched."""
+        if dry:
+            with cf.ThreadPoolExecutor(8) as ex:
+                return list(ex.map(lambda op: self.run_op(op, True), ops))
+        out, todo = [], list(ops)
+        with self.push_lock, cf.ThreadPoolExecutor(8) as ex:
+            proven = self.settings.all()["staged"] != "1"
+            while todo and not any(r.get("halt") for r in out):
+                n = 8 if proven else 1
+                batch, todo = todo[:n], todo[n:]
+                out += ex.map(lambda op: self.run_op(op, False), batch)
+                proven = proven or bool(out[-1].get("applied"))
+        bad = ", ".join(r["fw"] for r in out if r.get("halt"))
+        return out + [{"fw": fw["name"], "fw_id": fw["id"], "kind": kind, "ok": False, "skipped": True,
+                       "error": f"not attempted - stopped after the problem on {bad}"} for fw, kind, _ in todo]
+
+    def run_op(self, op, dry):
+        fw, kind, payload = op
+        r = {"fw": fw["name"], "fw_id": fw["id"], "kind": kind}
+        sec = 0 if dry else self.settings.num("guard_sec")
+        gid = secrets.token_hex(8)
+        payload = dict(payload, dry=dry)
+        if sec:
+            payload["guard"] = {"id": gid, "seconds": sec}
+        try:
+            if not dry:
+                b = self.backup(fw, "before change")  # never change a box we couldn't back up
+                r["backup"] = b.get("saved") or b.get("skipped")
+        except Exception as e:  # noqa: BLE001
+            r.update(ok=False, error=str(e))
             return r
+        try:
+            res = self.ssh.call(fw, kind, payload)
+        except Exception as e:  # noqa: BLE001
+            if dry:
+                r.update(ok=False, error=str(e))
+            elif sec:
+                self.settle(fw, gid, sec + 150, f"lost contact during the change ({e})", r)
+            else:
+                r.update(ok=False, halt=True, error=f"lost contact during the change - check this firewall: {e}")
+            return r
+        r.update(res)
+        if not dry and res.get("applied"):
+            if sec:
+                why = self.confirm(fw, gid, sec)
+                if why:
+                    self.settle(fw, gid, sec, why, r)
+                else:
+                    r["confirmed"] = True
+            self.safe_backup(fw, "after change" if r.get("applied") else "after rollback")
+        return r
 
-        lock = self.push_lock if not dry else threading.Lock()
-        with lock, cf.ThreadPoolExecutor(8) as ex:
-            return list(ex.map(one, ops))
+    def confirm(self, fw, gid, sec):
+        """Reconnect and cancel the rollback timer. Returns "" or the reason it wasn't confirmed."""
+        end, why, lost = time.time() + sec - 10, "could not reconnect after the change", ""
+        while time.time() < end:
+            try:
+                res = self.ssh.call(fw, "guard_confirm", {"id": gid}, timeout=25)
+                return "" if res.get("ok") else lost or res.get("error") or "not confirmed"
+            except Exception as e:  # noqa: BLE001
+                why = lost = f"could not reconnect after the change ({e})"
+            time.sleep(3)
+        return why
 
-    def push(self, kind, params, target_ids, dry):
+    def settle(self, fw, gid, wait, why, r):
+        """The change wasn't confirmed: find out how the firewall ended up and record it in r."""
+        end, state, note = time.time() + wait + 60, "unknown", ""
+        while time.time() < end:
+            try:
+                res = self.ssh.call(fw, "guard_abort", {"id": gid}, timeout=25)
+                state, note = res.get("state", "unknown"), res.get("note", "")
+                if state != "pending":
+                    break
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(3)
+        if state == "confirmed":  # the confirmation got through, only its reply was lost
+            return r.update(ok=True, applied=True, confirmed=True)
+        end_text = {"rolled_back": "the firewall put its previous rules back",
+                    "none": "the change was not made",
+                    "failed": "the firewall could NOT put its previous rules back - restore the backup by hand",
+                    "pending": "the rollback has not finished - check this firewall",
+                    }.get(state, "still unreachable - the firewall should have put its previous rules back, check it")
+        r.update(ok=False, applied=False, halt=state != "none", rolled_back=state == "rolled_back",
+                 error=f"{why}; {end_text}" + (f"; {note}" if note else ""))
+
+    def push(self, kind, params, target_ids, dry, first=None):
         payload, summary = validate_change(kind, params)
         if not target_ids:
             raise Invalid("pick at least one firewall")
         fws = [self.get(int(i)) for i in target_ids]
+        fws.sort(key=lambda f: str(f["id"]) != str(first))  # the one to try first; order is otherwise kept
         results = self.execute([(fw, kind, payload) for fw in fws], dry)
         if not dry:
             self.db.x("INSERT INTO changes(ts, kind, summary, params, results) VALUES(?,?,?,?,?)",
@@ -1919,9 +2200,11 @@ def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier
                                               muted=f"{fw['id']}:{c.get('refid')}" in muted))
                         up = fleet.db.q("SELECT * FROM updates WHERE fw_id=?", (fw["id"],))
                         up = up[0] if up else {"ts": None, "data": None, "error": None}
+                        ud = json.loads(up["data"]) if up["data"] else None
+                        ready = (ud or {}).get("ready")
                         ups.append({"fw": fw["name"], "client": fw["client"], "fw_id": fw["id"],
-                                    "version": d.get("version"), "ts": up["ts"], "error": up["error"],
-                                    "data": json.loads(up["data"]) if up["data"] else None})
+                                    "version": d.get("version"), "ts": up["ts"], "error": up["error"], "data": ud,
+                                    "todo": readiness(d.get("version"), ready) if ready else None})
                     certs.sort(key=lambda c: c["days"] if c["days"] is not None else 1e9)
                     return self.send(200, {"certs": certs, "updates": ups, "cert_days": settings.num("cert_days"),
                                            "checking": fleet.updates_busy.locked()})
@@ -2034,7 +2317,7 @@ def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier
                     return self.send(200, fleet.safe_backup(fleet.get(int(p["id"])), "manual"))
                 if u.path == "/api/push":
                     return self.send(200, fleet.push(p.get("kind"), p.get("params") or {},
-                                                     p.get("targets") or [], bool(p.get("dry", True))))
+                                                     p.get("targets") or [], bool(p.get("dry", True)), p.get("first")))
                 if u.path == "/api/undo":
                     return self.send(200, fleet.undo(int(p.get("id") or 0), bool(p.get("dry", True))))
                 if u.path == "/api/password":
@@ -2096,6 +2379,8 @@ def make_handler(fleet, hub, auth, ssh, secure, demo, settings, alerts, notifier
                         raise Invalid("an update check is already running")
                     threading.Thread(target=fleet.check_updates_all, args=(fws,), daemon=True).start()
                     return self.send(200, {"ok": True})
+                if u.path == "/api/nexus/probe":
+                    return self.send(200, ssh.call(fleet.get(int(p["id"])), "nexus_probe", {}, timeout=120))
                 if u.path == "/api/prune":
                     return self.send(200, {"ok": True, "removed": fleet.prune()})
                 return self.send(404, {"error": "not found"})

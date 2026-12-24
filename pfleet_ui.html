@@ -100,6 +100,10 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
  <h2>Updates <button class="b" id="mt-check" style="margin-left:8px;text-transform:none;letter-spacing:0">Check all now</button></h2>
  <div class="card scroll"><table><thead><tr><th>Firewall</th><th>pfSense</th><th>Packages with updates</th><th>Checked</th></tr></thead><tbody id="mt-updates"></tbody></table></div>
  <div class="small dim" style="margin-top:6px">Checked every 12 hours. pfleet only reports updates — install them from the firewall's GUI.</div>
+ <h2>Readiness for pfSense 26.10</h2>
+ <div class="card scroll"><table><thead><tr><th>Firewall</th><th>Version</th><th>DHCP</th><th>Installed packages</th><th>To do</th><th>Nexus</th></tr></thead><tbody id="mt-ready"></tbody></table></div>
+ <div class="small dim" style="margin-top:6px">Based on Netgate's 26.10 release notes and collected with the update check. It can't tell whether a package will work — check those yourself. <b>Probe</b> makes read-only calls to a firewall's Nexus API and shows which ones work.</div>
+ <div id="mt-probe"></div>
 </section>
 
 <!-- ============ CERTIFICATES ============ -->
@@ -235,6 +239,7 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
      <button class="b primary" id="preview">Preview (dry run)</button>
      <button class="b danger" id="apply" hidden></button>
     </div>
+    <div id="firstbox" class="small" style="margin-top:8px" hidden></div>
     <div id="pushres"></div>
    </div>
   </div>
@@ -340,6 +345,14 @@ code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12.5px
     <div class="status" id="al-status"></div>
    </div>
 
+   <h2>Safe changes</h2>
+   <div class="card" id="set-changes">
+    <div class="two"><div><label class="f">Rollback timer (30–180 seconds, 0 = off)</label><input data-k="guard_sec"></div></div>
+    <div class="small dim" style="margin-top:6px">After a rule or alias change, the firewall puts its old rules back unless pfleet reconnects within this time.</div>
+    <label class="check small"><input type="checkbox" data-k="staged"> Try each change on one firewall before the rest</label>
+    <div class="btns"><button class="b primary" data-save="set-changes">Save</button></div>
+   </div>
+
    <h2>Backup retention &amp; off-site copy</h2>
    <div class="card" id="set-backups">
     <div class="two">
@@ -406,7 +419,7 @@ function when(ts){return new Date(ts*1000).toLocaleString([], {month:'short',day
 let TAB='fleet';
 $$('#nav button').forEach(b=>b.onclick=()=>{TAB=b.dataset.t;$$('#nav button').forEach(x=>x.classList.toggle('on',x===b));
   $$('section').forEach(s=>s.classList.toggle('on',s.id==='t-'+TAB));
-  if(TAB==='changes')loadHistory(); if(TAB==='backups'){loadBackups();loadSettings()} if(TAB==='logs'){loadLogs();loadSettings()}
+  if(TAB==='changes'){loadHistory();loadSettings()} if(TAB==='backups'){loadBackups();loadSettings()} if(TAB==='logs'){loadLogs();loadSettings()}
   if(TAB==='settings'){loadKey();loadSettings()} if(TAB==='alerts')loadAlerts(); if(TAB==='maint')loadMaint(); if(TAB==='certs'){certForm();loadTLS()}});
 $('#logout').onclick=async()=>{await api('logout',{}).catch(()=>{});location.reload()};
 
@@ -487,27 +500,34 @@ function params(){
           src:$('#r-src').value,dst:$('#r-dst').value,dport:$('#r-dport').value,descr:$('#r-descr').value};
 }
 let PREVIEWED=null;
-function invalidate(){PREVIEWED=null;$('#apply').hidden=true}
+function invalidate(){PREVIEWED=null;$('#apply').hidden=true;$('#firstbox').hidden=true}
+function firstBox(rows){
+  const s=SET&&SET.settings,box=$('#firstbox');if(!s)return;
+  const staged=s.staged==='1'&&rows.length>1,g=+s.guard_sec;box.hidden=false;
+  box.innerHTML=(staged?`<label class="f">Try it first on</label><select id="first">${rows.map(x=>`<option value="${x.fw_id}">${esc(x.fw)}</option>`).join('')}</select>`:'')
+    +`<div class="dim" style="margin-top:6px">${staged?'The others follow only if that one works. ':''}${g?`Each firewall puts its old rules back if pfleet can't reconnect within ${g} seconds.`:'<span class="warnc">The rollback timer is off (Settings → Safe changes).</span>'}</div>`;
+}
 function req(dry){return {kind:$('#kind').value,params:params(),targets:selected(),dry}}
 $('#preview').onclick=async()=>{
   const r=req(true),btn=$('#preview');btn.disabled=true;$('#pushres').innerHTML='<p class="dim">Checking each firewall…</p>';
   try{const res=await api('api/push',r);showResults(res);
-    const willChange=res.results.filter(x=>x.ok&&x.action!=='none').length;
+    const rows=res.results.filter(x=>x.ok&&x.action!=='none'),willChange=rows.length;
     PREVIEWED=JSON.stringify(r);
-    if(willChange){$('#apply').hidden=false;$('#apply').textContent=`Apply to ${willChange} firewall${willChange>1?'s':''}`}
+    if(willChange){firstBox(rows);$('#apply').hidden=false;$('#apply').textContent=`Apply to ${willChange} firewall${willChange>1?'s':''}`}
   }catch(e){$('#pushres').innerHTML=`<p class="err">${esc(e.message)}</p>`}
   btn.disabled=false;
 };
 $('#apply').onclick=async()=>{
   const r=req(true);if(JSON.stringify(r)!==PREVIEWED){invalidate();return toast('Something changed — preview again',1)}
-  r.dry=false;const btn=$('#apply');btn.disabled=true;$('#pushres').innerHTML='<p class="dim">Backing up and applying…</p>';
-  try{const res=await api('api/push',r);showResults(res);toast('Done');loadHistory();loadFleet()}catch(e){$('#pushres').innerHTML=`<p class="err">${esc(e.message)}</p>`}
+  r.dry=false;r.first=$('#first')?$('#first').value:null;const btn=$('#apply');btn.disabled=true;
+  $('#pushres').innerHTML='<p class="dim">Backing up, applying and confirming… This takes a few minutes if a firewall has to roll back.</p>';
+  try{const res=await api('api/push',r);showResults(res);const bad=res.results.filter(x=>!x.ok).length;toast(bad?`${bad} firewall${bad>1?'s':''} not changed — see the results`:'Done',bad);loadHistory();loadFleet()}catch(e){$('#pushres').innerHTML=`<p class="err">${esc(e.message)}</p>`}
   btn.disabled=false;invalidate();
 };
 function resultText(x){
   if(!x.ok) return `<span class="err">✗ ${esc(x.error)}</span>`;
   let t={create:'<span class="okc">+ create</span>',update:'<span class="warnc">~ update</span>',delete:'<span class="err">− delete</span>',none:'<span class="dim">= no change</span>'}[x.action]||esc(x.action);
-  if(x.applied) t+=' <span class="okc">applied</span>';
+  if(x.applied) t+=` <span class="okc">applied${x.confirmed?' and confirmed':''}</span>`;
   if(x.before&&x.after&&x.action==='update'){const b=new Set(x.before.entries),a=new Set(x.after.entries);
     const add=[...a].filter(e=>!b.has(e)),rem=[...b].filter(e=>!a.has(e));
     t+=`<div class="small mono">${add.length?`<span class="okc">+${add.length}: ${esc(add.slice(0,6).join(' '))}${add.length>6?' …':''}</span> `:''}${rem.length?`<span class="err">−${rem.length}: ${esc(rem.slice(0,6).join(' '))}${rem.length>6?' …':''}</span>`:''}</div>`}
@@ -571,6 +591,23 @@ async function loadMaint(){
     return `<tr><td>${esc(u.client?u.client+' / ':'')}${esc(u.fw)}</td><td>${sv}</td><td>${pk}</td>
       <td class="small dim">${u.ts?ago(u.ts):'not yet'}${u.error?`<div class="err">${esc(u.error)}</div>`:''}</td></tr>`}).join('')
     ||'<tr><td colspan="4" class="dim">No firewalls yet.</td></tr>';
+  $('#mt-ready').innerHTML=d.updates.map(u=>{const r=(u.data||{}).ready,cls={fix:'err',plan:'warnc',info:'dim'},word={fix:'Fix first',plan:'Plan',info:'Note'};
+    const todo=u.todo?u.todo.map(([l,t])=>`<div class="small"><span class="${cls[l]}">${word[l]}:</span> ${esc(t)}</div>`).join('')||'<span class="okc">nothing found</span>':'<span class="dim">not checked yet</span>';
+    return `<tr><td>${esc(u.client?u.client+' / ':'')}${esc(u.fw)}</td><td>${esc(u.version||'unknown')}</td><td>${r?(r.dhcp_ifs?(r.dhcp==='kea'?'Kea':'ISC'):'<span class="dim">off</span>'):''}</td>
+      <td class="small">${r?esc(r.pkgs.join(', '))||'<span class="dim">none</span>':''}</td><td>${todo}</td>
+      <td style="white-space:nowrap">${r?(r.nexus?'<span class="okc">on</span> ':'<span class="dim">off</span> '):''}<button class="b" data-name="${esc(u.fw)}" onclick="probeNexus(${u.fw_id},this)">Probe</button></td></tr>`}).join('')
+    ||'<tr><td colspan="6" class="dim">No firewalls yet.</td></tr>';
+}
+async function probeNexus(id,b){
+  b.disabled=true;const box=$('#mt-probe'),name=esc(b.dataset.name);box.innerHTML=`<p class="dim">Probing ${name}…</p>`;
+  try{const r=await api('api/nexus/probe',{id});
+    if(!r.ok)throw new Error(r.error);
+    box.innerHTML=`<h2>Nexus API on ${name}</h2><div class="card">`+(r.socket?`<table><thead><tr><th>Call</th><th>Result</th><th>Time</th><th>Fields returned</th></tr></thead><tbody>${r.calls.map(c=>
+      `<tr><td class="mono">${esc(c.path)}</td><td class="${c.code===200&&c.json?'okc':'err'}">${c.code||''} ${esc(c.error||(c.json?'':'not JSON'))}</td><td class="dim">${c.ms} ms</td><td class="small dim">${esc(c.fields.join(', '))}</td></tr>`).join('')}</tbody></table>
+      <div class="small dim" style="margin-top:8px">${r.aliases_match==null?'Aliases could not be compared with config.xml.':r.aliases_match?'Alias names match config.xml.':'<span class="warnc">Alias names differ from config.xml.</span>'}</div>`
+      :'<span class="dim">Nexus is not running here. It is turned on under System → Advanced → Netgate Nexus.</span>')+'</div>';
+  }catch(e){box.innerHTML=`<p class="err">${name}: ${esc(e.message)}</p>`}
+  b.disabled=false;
 }
 async function muteCert(b){try{await api('api/certs/mute',{fw_id:+b.dataset.fw,refid:b.dataset.ref,mute:!!b.dataset.mute});loadMaint()}catch(e){toast(e.message,1)}}
 $('#mt-check').onclick=async()=>{try{await api('api/updates/check',{});toast('Checking — takes a minute or two');loadMaint();setTimeout(loadMaint,60000)}catch(e){toast(e.message,1)}};
